@@ -90,17 +90,31 @@ Set `OPENTUI_NODE_MODULES` to that `node_modules` path if the default is wrong.
 The runner deliberately keeps the live plugin folder free of `node_modules`, so
 it cannot change how the running TUI resolves the plugin's imports.
 
+## OpenCode v2.6.7 status
+
+Still required on v2.6.7: the stock host continues to gate the core sidebar off
+for `parentID` sessions, so the plugin uses `sidebar.content` where the sidebar
+renders and its right-pane `session.panel` fallback on stock hosts. The
+`latestTaskDescription` title lookup recognizes both the legacy `task` and the
+v2.6.7 `subagent` tool names so resumed-child titles stay current.
+
 ## How the sidebar is shown for subagents
 
-The core TUI renders its `Sidebar` — and therefore the `sidebar.content` slot —
-for every session, including subagents. The sidebar is laid out as a flex
-sibling of the session pane, so the host resizes the main panel to make room for
-it. The plugin contributes the subagent family tree to `sidebar.content`, so the
-tree appears in the right pane without covering the main or bottom panels. The
-whole family (the root's descendants: parent, siblings and children of the
-current session) is shown, so the user sees where they are in the tree.
+On hosts that render the core `Sidebar` for subagent sessions (the patched /
+ungated build), the sidebar is laid out as a flex sibling of the session pane,
+so the host resizes the main panel to make room for it. The plugin contributes
+the subagent family tree to `sidebar.content`, and it appears in the right pane
+without covering the main or bottom panels.
+
+On **stock** OpenCode v2.6.7 (and earlier stock V2 hosts) the core sidebar is
+gated off for `parentID` sessions, so `sidebar.content` never mounts for them.
+The plugin detects that (the slot render callback did not run) and auto-opens a
+right-pane `session.panel` fallback (`subagent-tree`) for the child session,
+showing the same tree. The whole family (the root's descendants: parent,
+siblings and children of the current session) is shown, so the user sees where
+they are in the tree.
 
 An earlier revision rendered an absolutely-positioned overlay from the `app` slot
-to work around a host that gated the sidebar off for `parentID` sessions. That
-gate is gone, so the overlay only covered the main panel (or the core sidebar)
-and has been removed in favour of contributing to `sidebar.content`.
+to work around the sidebar gate. That overlay only covered the main panel (or the
+core sidebar) and has been removed in favour of `sidebar.content` plus the
+`session.panel` fallback.

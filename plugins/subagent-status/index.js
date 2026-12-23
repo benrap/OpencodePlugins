@@ -25,8 +25,11 @@
  *     construction — the endpoint has no model parameter. It is therefore the
  *     default here. No direct HTTP call, no service password, no bypass.
  *
- *       ctx.generate.text(input) -> Promise<{ text: string }>
+ *       ctx.experimental.generate.text(input) -> Promise<{ text: string }>
  *     where `input` is `{ prompt, model? }` (v2 has no `location` field).
+ *     OpenCode v2.6.7 exposes this under `ctx.experimental.generate.text`; older
+ *     hosts expose `ctx.generate.text`. Both are accepted, preferring the
+ *     experimental namespace.
  *     Backed by the `@opencode/Generate` service
  *     (POST /api/experimental/generate) — a STATELESS call. It stamps the
  *     request with a freshly created synthetic `x-opencode-session` id, so the
@@ -378,11 +381,12 @@ async function readSessionModel(ctx, sessionID) {
  * Generate the summary.
  *
  * Order of preference:
- *   1. Explicit `model` override -> `ctx.generate.text({ prompt, model })`.
+ *   1. Explicit `model` override -> stateless generate text
+ *      (`ctx.experimental.generate.text` on v2.6.7, else `ctx.generate.text`).
  *   2. `ctx.session.generate({ sessionID, prompt })` — the LEGAL default. It
  *      runs as the target session, so it works with the free tier and uses the
  *      session's own agent + model (the endpoint has no model parameter).
- *   3. Stateless `ctx.generate.text`, preferring the session's model read via
+ *   3. Stateless generate text, preferring the session's model read via
  *      `ctx.session.get`.
  *
  * Each mechanism is attempted defensively; if all fail the collected errors are
@@ -404,15 +408,28 @@ async function generateSummary(ctx, { sessionID, prompt, model }) {
   };
 
   const tryGenerateText = async (ref) => {
-    const fn = ctx && ctx.generate && ctx.generate.text;
-    if (typeof fn !== 'function') return undefined;
-    try {
-      const text = extractText(await fn(ref ? { prompt, model: ref } : { prompt })).trim();
-      return text || undefined;
-    } catch (error) {
-      errors.push(`ctx.generate.text: ${errorMessage(error)}`);
-      return undefined;
+    // Prefer the v2.6.7 experimental namespace; fall back to the legacy
+    // top-level location exposed by older V2 hosts.
+    const candidates = [];
+    const experimentalText =
+      ctx && ctx.experimental && ctx.experimental.generate && ctx.experimental.generate.text;
+    if (typeof experimentalText === 'function') {
+      candidates.push(['ctx.experimental.generate.text', experimentalText]);
     }
+    const legacyText = ctx && ctx.generate && ctx.generate.text;
+    if (typeof legacyText === 'function' && legacyText !== experimentalText) {
+      candidates.push(['ctx.generate.text', legacyText]);
+    }
+
+    for (const [label, fn] of candidates) {
+      try {
+        const text = extractText(await fn(ref ? { prompt, model: ref } : { prompt })).trim();
+        if (text) return text;
+      } catch (error) {
+        errors.push(`${label}: ${errorMessage(error)}`);
+      }
+    }
+    return undefined;
   };
 
   // 1. Explicit override: only the stateless API can honour a chosen model.
@@ -432,7 +449,7 @@ async function generateSummary(ctx, { sessionID, prompt, model }) {
   if (stateless) return stateless;
 
   throw new Error(
-    'no text-generation API succeeded (ctx.session.generate / ctx.generate.text)' +
+    'no text-generation API succeeded (ctx.session.generate / ctx.experimental.generate.text / ctx.generate.text)' +
       (errors.length ? `: ${errors.join('; ')}` : ''),
   );
 }

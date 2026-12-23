@@ -6,9 +6,17 @@ child/subagent session you are currently viewing.
 ## The gap this fills
 
 > **Version note:** the stock-host analysis below was performed against OpenCode
-> v2.0.27 and was not re-audited for v2.1.4. On the patched v2.1.4 build
+> v2.0.27; the child-Prompt gate still applies to stock v2.6.7 (see
+> [OpenCode v2.6.7 status](#opencode-v267-status)). On the patched build
 > (`opencode-patch`), the host's inline child steer composer already provides
 > this capability, so this plugin is only needed on stock hosts.
+
+## OpenCode v2.6.7 status
+
+The stock v2.6.7 TUI still hides its child-session `<Prompt>`, so
+`subagent-steer` remains needed there. On the patched build the host's inline
+child steer composer closes the gap. For non-TUI/agent use, stock v2.6.7 also
+offers `opencode_session_prompt`.
 
 On **stock** OpenCode v2.0.27 the host **hides its own message prompt for child
 sessions**. In `packages/tui/src/routes/session/index.tsx` the composer is

@@ -348,6 +348,75 @@ await checkAsync("state mode is unchanged (outcome succeeded -> finished)", asyn
   assert.equal(result.content, "finished");
 });
 
+await checkAsync("summary mode prefers ctx.experimental.generate.text on v2.6.7", async () => {
+  const calls = [];
+  const ctx = {
+    session: {
+      get: async () => ({}),
+      context: async () => [{ type: "user", text: "hello" }],
+    },
+    experimental: {
+      generate: {
+        text: async (input) => {
+          calls.push(["experimental", input]);
+          return { text: "experimental summary" };
+        },
+      },
+    },
+    generate: {
+      text: async (input) => {
+        calls.push(["legacy", input]);
+        return { text: "legacy summary" };
+      },
+    },
+  };
+  const tool = makeTool(ctx, createRegistry());
+  const result = await tool.execute({ sessionID: "ses_x", mode: "summary" });
+  assert.equal(result.output.summary, "experimental summary");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "experimental");
+});
+
+await checkAsync("summary mode falls back to ctx.generate.text and legacy failures fall through", async () => {
+  const ctx = {
+    session: {
+      get: async () => ({}),
+      context: async () => [{ type: "user", text: "hello" }],
+    },
+    generate: {
+      text: async () => ({ text: "legacy summary" }),
+    },
+  };
+  const tool = makeTool(ctx, createRegistry());
+  const result = await tool.execute({ sessionID: "ses_x", mode: "summary" });
+  assert.equal(result.output.summary, "legacy summary");
+
+  let legacyCalled = false;
+  const throwingCtx = {
+    session: {
+      get: async () => ({}),
+      context: async () => [{ type: "user", text: "hello" }],
+    },
+    experimental: {
+      generate: {
+        text: async () => {
+          throw new Error("experimental unavailable");
+        },
+      },
+    },
+    generate: {
+      text: async () => {
+        legacyCalled = true;
+        return { text: "fallback after experimental failure" };
+      },
+    },
+  };
+  const fallbackTool = makeTool(throwingCtx, createRegistry());
+  const fallback = await fallbackTool.execute({ sessionID: "ses_x", mode: "summary" });
+  assert.equal(fallback.output.summary, "fallback after experimental failure");
+  assert.equal(legacyCalled, true);
+});
+
 await checkAsync("summary mode still routes to generation (empty messages path)", async () => {
   const ctx = { session: { get: async () => ({}) } };
   const tool = makeTool(ctx, createRegistry());

@@ -8,6 +8,17 @@ Windows after ~5 minutes on battery.
 
 **Windows-only.** On non-Windows hosts the plugin is a harmless no-op.
 
+## v2.6.7 status
+
+On OpenCode v2.6.7 the **Desktop** app has native system-only keep-awake
+(`keep-awake.rs`). That native helper keeps the system awake but does **not**
+provide display-on mode and does **not** handle the battery `EXECTIME` limit
+(see below).
+
+This plugin is still required for the **Windows CLI and headless/server**
+hosts, which have no native keep-awake, and remains useful on Desktop when you
+need `keepDisplayOn` or the `EXECTIME` battery-timeout detection/apply flow.
+
 ## How it works
 
 The plugin subscribes to the OpenCode event stream. On

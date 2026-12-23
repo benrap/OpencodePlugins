@@ -4,6 +4,14 @@ An OpenCode V2 plugin that registers a `subagent-status` tool. It lets a
 parent agent probe a subagent's state WITHOUT pulling the subagent's raw
 transcript into its own context.
 
+## OpenCode v2.6.7 status
+
+Compatible with v2.6.7. For `summary` mode, generation tries the session-scoped
+`ctx.session.generate` first (the legal default), then falls back to stateless
+`ctx.experimental.generate.text` on v2.6.7 (or legacy `ctx.generate.text` on
+older hosts); an explicit `model` override uses the stateless API first. The
+default mode remains `state`, which makes no LLM call.
+
 ## How it works
 
 The tool reads the target session's recent conversation and returns a summary.

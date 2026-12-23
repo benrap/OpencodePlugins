@@ -5,6 +5,15 @@ you are currently viewing **and all of its descendant subagents, recursively**.
 It adds a **`ctrl+d`** keybind and a **`/abort`** slash command that both do the
 same thing: interrupt the viewed subagent's whole subtree.
 
+## OpenCode v2.6.7 status
+
+On the **patched** v2.6.7 build, `cancelBackground` is restored, so interrupts
+also cancel the subtree's outstanding background jobs. On **stock** v2.6.7,
+`session.interrupt` drops `cancelBackground`; the stock TUI's native
+`composer.subagent.interrupt` covers interrupting a viewed subagent, while this
+plugin still adds recursive, descendants-first subtree abort via `/abort` and
+`ctrl+d`.
+
 ## What it does
 
 - Adds the keybind command **`subagent.abort`** ("Abort viewed subagent"),

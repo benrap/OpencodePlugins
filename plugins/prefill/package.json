@@ -1,7 +1,7 @@
 {
   "name": "opencode-prefill",
   "version": "1.0.0",
-  "description": "OpenCode V2 plugin: per-message opt-in message injection (assistant prefill / conversation steering) triggered by a trailing #prefill marker that is stripped before persistence",
+  "description": "OpenCode V2 plugin: per-message opt-in message injection (assistant prefill / conversation steering) triggered by a #prefill separator that persists the first part and injects the remaining parts request-only",
   "author": "benrap",
   "license": "MIT",
   "repository": {

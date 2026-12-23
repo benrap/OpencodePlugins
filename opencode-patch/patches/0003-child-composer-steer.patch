@@ -1,13 +1,12 @@
-# 0003: render an inline steer composer while viewing a child/subagent session.
-# Child sessions keep the normal Prompt (labelled "Steer this subagent", blue palette,
-# child's own agent) instead of force-opening the subagent picker, so typed text is
-# delivered to the child as a steer. Regenerated against opencode v2.1.4
-# (68bc26b7da1990ce10ffecfbc1e09eb13aa5d824).
+# 0003: inline steer composer for child/subagent sessions.
+# Viewing a child renders the host Prompt as a blue steer composer targeting the child's own
+# agent, keeps the subagent picker opt-in, and updates navigation/steer regression tests.
+# Regenerated against opencode v2.6.7 (e78283a2217c8c7501c5b45a4687ab1781f8e8c2).
 diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
-index 76e9996..af034ff 100644
+index 16b75740..f0258c48 100644
 --- a/packages/tui/src/app.tsx
 +++ b/packages/tui/src/app.tsx
-@@ -788,7 +788,7 @@ function App() {
+@@ -846,7 +846,7 @@ function App() {
                location.error?.location,
              ),
            })
@@ -16,7 +15,7 @@ index 76e9996..af034ff 100644
            if (model) local.model.set(model)
            dialog.clear()
          },
-@@ -815,7 +815,7 @@ function App() {
+@@ -873,7 +873,7 @@ function App() {
                location.error?.location,
              ),
            })
@@ -26,10 +25,10 @@ index 76e9996..af034ff 100644
            dialog.clear()
          },
 diff --git a/packages/tui/src/component/prompt/index.tsx b/packages/tui/src/component/prompt/index.tsx
-index 73e326f..f640f5a 100644
+index d0334a80..dc1f44cd 100644
 --- a/packages/tui/src/component/prompt/index.tsx
 +++ b/packages/tui/src/component/prompt/index.tsx
-@@ -100,6 +100,15 @@ export type PromptRef = {
+@@ -130,6 +130,15 @@ export type PromptRef = {
  const DRAFT_RETENTION_MIN_CHARS = 20
  const revealedPromptMetadata = new WeakSet<object>()
  
@@ -45,7 +44,7 @@ index 73e326f..f640f5a 100644
  function randomIndex(count: number) {
    if (count <= 0) return 0
    return Math.floor(Math.random() * count)
-@@ -1658,7 +1667,24 @@ export function Prompt(props: PromptProps) {
+@@ -1863,7 +1872,24 @@ export function Prompt(props: PromptProps) {
    })
    const maxHeight = createMemo(() => Math.max(6, Math.floor(dimensions().height / 3)))
  
@@ -71,7 +70,7 @@ index 73e326f..f640f5a 100644
  
    return (
      <>
-@@ -1666,7 +1692,7 @@ export function Prompt(props: PromptProps) {
+@@ -1871,7 +1897,7 @@ export function Prompt(props: PromptProps) {
          <box
            width="100%"
            border={["left"]}
@@ -80,7 +79,7 @@ index 73e326f..f640f5a 100644
            customBorderChars={{
              ...SplitBorder.customBorderChars,
              bottomLeft: "╹",
-@@ -1752,7 +1778,7 @@ export function Prompt(props: PromptProps) {
+@@ -1974,7 +2000,7 @@ export function Prompt(props: PromptProps) {
              <textarea
                width="100%"
                placeholder={placeholderText()}
@@ -89,7 +88,7 @@ index 73e326f..f640f5a 100644
                textColor={muted() ? theme.text.muted : theme.text.base}
                focusedTextColor={muted() ? theme.text.muted : theme.text.base}
                minHeight={1}
-@@ -1857,7 +1883,7 @@ export function Prompt(props: PromptProps) {
+@@ -2085,7 +2111,7 @@ export function Prompt(props: PromptProps) {
          <box
            height={1}
            border={["left"]}
@@ -99,10 +98,10 @@ index 73e326f..f640f5a 100644
              ...EmptyBorder,
              vertical: promptBg().a !== 0 ? "╹" : " ",
 diff --git a/packages/tui/src/context/local.tsx b/packages/tui/src/context/local.tsx
-index d3304eb..f7470ed 100644
+index 317c2947..0fbf084c 100644
 --- a/packages/tui/src/context/local.tsx
 +++ b/packages/tui/src/context/local.tsx
-@@ -62,6 +62,17 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
+@@ -78,6 +78,17 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
        const visibleAgents = createMemo(() =>
          (data.location.agent.list(location.ref) ?? []).filter((agent) => !agent.hidden),
        )
@@ -120,7 +119,7 @@ index d3304eb..f7470ed 100644
        const [agentStore, setAgentStore] = createStore({
          current: undefined as string | undefined,
          draftBySession: {} as Record<string, { agent?: string } | undefined>,
-@@ -84,9 +95,14 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
+@@ -100,9 +111,14 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
        })
        return {
          list() {
@@ -136,8 +135,8 @@ index d3304eb..f7470ed 100644
            const draft = route.data.type === "session" ? agentStore.draftBySession[route.data.sessionID] : undefined
            const selected =
              route.data.type === "session"
-@@ -98,7 +114,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
-           return agents().find((agent) => agent.id === selected) ?? agents().at(0)
+@@ -115,7 +131,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
+           return primaryAgents().find((agent) => agent.id === selected) ?? agents().at(0)
          },
          set(id: string) {
 -          if (!agents().some((agent) => agent.id === id))
@@ -145,7 +144,7 @@ index d3304eb..f7470ed 100644
              return toast.show({
                variant: "warning",
                message: `Agent not found: ${id}`,
-@@ -118,10 +134,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
+@@ -135,10 +151,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
            batch(() => {
              const current = this.current()
              if (!current) return
@@ -162,41 +161,34 @@ index d3304eb..f7470ed 100644
            })
          },
 diff --git a/packages/tui/src/routes/session/index.tsx b/packages/tui/src/routes/session/index.tsx
-index 7617357..5941780 100644
+index 11d97de2..becd91f3 100644
 --- a/packages/tui/src/routes/session/index.tsx
 +++ b/packages/tui/src/routes/session/index.tsx
-@@ -1390,7 +1390,10 @@ export function Session(props: {
-       id: "session.child.first",
+@@ -276,9 +276,7 @@ export function Session(props: {
+     open: false,
+     tab: undefined as string | undefined,
+   })
+-  const composerVisible = createMemo(
+-    () => promptedPermissions().length === 0 && (composer.open || (!!session()?.parentID && forms().length === 0)),
+-  )
++  const composerVisible = createMemo(() => promptedPermissions().length === 0 && composer.open)
+   props.onTerminalPicker?.(() => setComposer({ open: true, tab: "terminals" }))
+   onCleanup(() => props.onTerminalPicker?.(undefined))
+   createEffect(() => {
+@@ -1713,7 +1711,10 @@ export function Session(props: {
        group: "Session",
-       run: () => {
--        if (composer.open || session()?.parentID) setComposer("open", false)
-+        // Child sessions already render the inline steer composer, so the
-+        // picker is opt-in there: toggle it open/closed like a main session
-+        // instead of always closing it.
-+        if (composer.open) setComposer("open", false)
-         else setComposer({ open: true, tab: "subagents" })
+       run: (tab?: string) => {
+         if (tab === "shell" || tab === "subagents" || tab === "jobs") setComposer({ open: true, tab })
+-        else if (composer.open || session()?.parentID) setComposer("open", false)
++        // Child sessions render the inline steer composer, so the picker is
++        // opt-in there: toggle it open/closed like a main session instead of
++        // always closing it.
++        else if (composer.open) setComposer("open", false)
+         else setComposer({ open: true, tab: openingTab() })
          dialog.clear()
        },
-@@ -1592,7 +1595,7 @@ export function Session(props: {
-               <Slot path="session.composer.top" input={{ sessionID: route.sessionID }} />
-               <Composer
-                 sessionID={route.sessionID}
--                open={composer.open || (!!session()?.parentID && forms().length === 0)}
-+                open={composer.open}
-                 defaultTab={composer.tab ?? (session()?.parentID ? "subagents" : undefined)}
-                 onClose={() => {
-                   const parent = session()?.parentID
-@@ -1606,7 +1609,7 @@ export function Session(props: {
-                 visibleTerminalID={props.visibleTerminalID}
-               />
-               <Switch>
--                <Match when={composer.open || (!!session()?.parentID && forms().length === 0)}>{null}</Match>
-+                <Match when={composer.open}>{null}</Match>
-                 <Match when={promptedPermissions().length > 0}>
-                   <Show when={promptedPermissions()[0]?.id} keyed>
-                     {(_) => {
-@@ -1642,6 +1645,10 @@ export function Session(props: {
-                     visible={true}
+@@ -2003,6 +2004,10 @@ export function Session(props: {
+                     visible={!findOpen()}
                      ref={bind}
                      muted={props.promptMuted}
 +                    // Child sessions render this same Prompt as the inline steer
@@ -204,14 +196,14 @@ index 7617357..5941780 100644
 +                    // untouched (placeholders undefined => default copy).
 +                    placeholders={session()?.parentID ? { normal: ["Steer this subagent…"] } : undefined}
                      onSubmit={() => {
-                       toBottom()
+                       if (config.session?.submit_scroll !== "keep") toBottom()
                      }}
 diff --git a/packages/tui/test/child-composer-steer.test.tsx b/packages/tui/test/child-composer-steer.test.tsx
 new file mode 100644
-index 0000000..f38e640
+index 00000000..3b0333f4
 --- /dev/null
 +++ b/packages/tui/test/child-composer-steer.test.tsx
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,173 @@
 +import { expect, test } from "bun:test"
 +import type { TestRendererSetup } from "@opentui/core/testing"
 +import { createAppFixture } from "./fixture/app"
@@ -279,6 +271,7 @@ index 0000000..f38e640
 +    args: { sessionID },
 +    config,
 +    fetch: async (url, request) => {
++      if (url.pathname === "/api/location") return json(location)
 +      if (url.pathname === "/api/session") {
 +        if (url.searchParams.has("parentID")) return json({ data: [], cursor: {} })
 +        return json({ data: [parent, child], cursor: {} })
@@ -384,3 +377,16 @@ index 0000000..f38e640
 +  await setup.waitForFrame((value) => value.includes("Subagents"))
 +  expect(setup.captureCharFrame()).toContain("Subagents")
 +}, 60000)
+diff --git a/packages/tui/test/session-subagent-navigation.test.tsx b/packages/tui/test/session-subagent-navigation.test.tsx
+index 3cb487e5..f143aa0b 100644
+--- a/packages/tui/test/session-subagent-navigation.test.tsx
++++ b/packages/tui/test/session-subagent-navigation.test.tsx
+@@ -77,7 +77,7 @@ test("Home and End navigate a subagent transcript", async () => {
+   })
+   await setup.ready
+   expect(
+-    await setup.waitForFrame((frame) => frame.includes("Message 19") && frame.includes("Subagents")),
++    await setup.waitForFrame((frame) => frame.includes("Message 19") && frame.includes("Steer this subagent")),
+   ).not.toContain("Message 0")
+   setup.mockInput.pressKey("HOME")
+   expect(await setup.waitForFrame((frame) => frame.includes("Message 0"))).not.toContain("Message 19")

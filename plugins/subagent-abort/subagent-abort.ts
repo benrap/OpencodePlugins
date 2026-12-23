@@ -456,9 +456,10 @@ async function interrupt(
     throw new Error("session.interrupt is unavailable on this runtime")
   }
   // v2.0.6 reads `resume`; older/newer builds may read `continue` or nothing.
-  // `cancelBackground` is required by the patched v2.1.4 runtime to stop a
-  // `waiting` session: a default interrupt is foreground-only and returns
-  // `interrupted:false` for a parked session with durable background work.
+  // `cancelBackground` is required by the patched runtime (including v2.6.7)
+  // to stop a `waiting` session: a default interrupt is foreground-only and
+  // returns `interrupted:false` for a parked session with durable background
+  // work.
   const attempts: Record<string, unknown>[] = [
     { sessionID, resume: false, cancelBackground: true },
     { sessionID, continue: false, cancelBackground: true },

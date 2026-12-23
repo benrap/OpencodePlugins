@@ -52,8 +52,9 @@
  *   - A message that is ONLY the marker(s) (e.g. `#prefill` or
  *     `#prefill #prefill`, optionally surrounded by whitespace) is a no-op: the
  *     text is left untouched and the session is not armed.
- *   - A trailing marker with a single non-empty part (e.g. `message1 #prefill`)
- *     persists `message1` but injects nothing (there is nothing to inject).
+ *   - The separator with a single non-empty part (e.g. `message1 #prefill`)
+ *     persists `message1` but injects nothing (there is no following part to
+ *     inject).
  *   - Idempotency: admission is not an exactly-once boundary (concurrent
  *     submissions may run the hook more than once). Re-admission of the
  *     already-rewritten text (which has no marker) is recognised by comparing

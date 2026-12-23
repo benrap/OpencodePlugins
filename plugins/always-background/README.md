@@ -5,6 +5,18 @@ tool call **except** `shell` and `subagent` (which have their own `background`
 input the user controls explicitly). This prevents tools like `read`, `edit`,
 `subagent-status`, etc. from blocking the session.
 
+## v2.6.7 status
+
+**Obsolete on OpenCode v2.6.7.** Subagents are always backgrounded by the host,
+and only `shell` and `execute` expose a `background` input, so there is no tool
+left that needs `background: true` forced on it. On v2.6.7 this plugin is
+effectively a harmless no-op.
+
+It is **kept for older hosts** where tools such as `read`, `edit`, or
+`subagent-status` could still block the session and needed background
+enforcement. Do not install it on v2.6.7; older OpenCode V2 hosts can continue
+to use it unchanged.
+
 ## How it works
 
 The plugin registers an `execute.before` tool hook and mutates each matching

@@ -88,8 +88,10 @@ no nudge).
   `#prefill #prefill` (optionally with surrounding whitespace), is left
   untouched and does not arm injection. Stripping it would leave an empty,
   invalid user message.
-- **Trailing marker with one non-empty part** — e.g. `message1 #prefill`
-  persists `message1` but injects nothing (there is nothing to inject).
+- **Separator with one non-empty part** — e.g. `message1 #prefill`. The marker
+  is a separator, not a trailing marker: it splits the message into one
+  non-empty part, so `message1` is persisted and nothing is injected (there is
+  no following part to inject).
 
 ## Install
 

@@ -663,7 +663,8 @@ check("resolveMutedColor: hue.neutral 300 then hardcoded grey", () => {
 })
 
 // --------------------------- (h) latestTaskDescription (stale title on resume)
-// Newest `task` tool part in the PARENT messages that references the child wins.
+// Newest `task`/`subagent` tool part in the PARENT messages that references the
+// child wins. OpenCode v2.6.7 renamed the spawning tool from `task` to `subagent`.
 const taskPart = (sessionId, description) => ({
   type: "tool",
   name: "task",
@@ -736,6 +737,34 @@ check("latestTaskDescription: returns undefined when there is no match", () => {
   ]
   assert.equal(latestTaskDescription(messages, "ses_child"), undefined)
   assert.equal(latestTaskDescription([], "ses_child"), undefined)
+})
+
+check("latestTaskDescription: accepts both task and subagent tool names", () => {
+  // OpenCode v2.6.7 emits `subagent`; older hosts emit `task`.
+  const legacy = {
+    type: "tool",
+    name: "task",
+    state: { input: { description: "old task description" }, metadata: { sessionId: "ses_child" } },
+  }
+  const current = {
+    type: "tool",
+    name: "subagent",
+    state: { input: { description: "new subagent description" }, metadata: { sessionId: "ses_child" } },
+  }
+  assert.equal(latestTaskDescription([{ content: [current] }], "ses_child"), "new subagent description")
+  assert.equal(latestTaskDescription([{ content: [legacy] }], "ses_child"), "old task description")
+  assert.equal(
+    latestTaskDescription([{ content: [legacy, current] }], "ses_child"),
+    "new subagent description",
+  )
+  // Alternate shape using part.tool rather than part.name.
+  const alternate = {
+    type: "tool-invocation",
+    tool: "subagent",
+    metadata: { sessionId: "ses_child" },
+    state: { title: "from alternate subagent shape" },
+  }
+  assert.equal(latestTaskDescription([{ content: [alternate] }], "ses_child"), "from alternate subagent shape")
 })
 
 check("latestTaskDescription: accepts alternate tool/metadata/description shapes", () => {

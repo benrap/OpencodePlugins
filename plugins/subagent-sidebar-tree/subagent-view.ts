@@ -512,20 +512,24 @@ function latestAssistantActivity(messages: readonly unknown[]): string | undefin
 }
 
 /**
- * Description of the NEWEST `task` tool call in a PARENT session's messages
- * that targets `childSessionID`.
+ * Description of the NEWEST `task` or `subagent` tool call in a PARENT
+ * session's messages that targets `childSessionID`. (OpenCode v2.6.7 renamed
+ * the spawning tool to `subagent`; older hosts use `task`, so both names are
+ * recognized.)
  *
  * OpenCode does not update a child session's `title` when that child is
  * continued/resumed, so a sidebar that renders `session.title` goes stale while
  * the actual chat shows the new text. The authoritative newest text is the
- * `description` passed to the most recent Task tool call in the parent's
- * messages (`ctx.metadata({ title: params.description, metadata: { sessionId } })`).
+ * `description` passed to the most recent Task/Subagent tool call in the
+ * parent's messages (`ctx.metadata({ title: params.description, metadata: { sessionId } })`).
  *
  * Scans messages newest -> oldest and, within each, parts newest -> oldest.
  * Fully defensive (accepts `tool`, `tool-invocation`/`tool_call`, `name`/`tool`,
  * nested or direct `metadata`/`input`, `sessionId`/`sessionID`/`task_id`/
  * `taskId`), tolerates malformed input, and never throws.
  */
+export const SPAWN_TOOL_NAMES: ReadonlySet<string> = new Set(["task", "subagent"])
+
 export function latestTaskDescription(
   messages: readonly unknown[],
   childSessionID: string,
@@ -543,8 +547,8 @@ export function latestTaskDescription(
       const type = part.type
       const isToolPart = type === "tool" || type === "tool-invocation" || type === "tool_call"
       const name = stringValue(part.name) ?? stringValue(part.tool)
-      if (name !== "task") continue
-      if (!isToolPart && stringValue(part.tool) !== "task") continue
+      if (!name || !SPAWN_TOOL_NAMES.has(name)) continue
+      if (!isToolPart && !SPAWN_TOOL_NAMES.has(stringValue(part.tool) ?? "")) continue
 
       const state = isRecord(part.state) ? part.state : undefined
       const stateMetadata = state && isRecord(state.metadata) ? state.metadata : undefined

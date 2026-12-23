@@ -1,199 +1,176 @@
-# 0005: cancelled shell/subagent notices do not resume their owner.
-# A cancelled background shell or subagent still records its notice for context, but sends
-# resume: false so aborting does not start a fresh model turn; after clearing its marker it
-# asks the execution layer to settle a parked waiting owner. Adds regression coverage for
-# the cancelled-child settle path. Regenerated against opencode v2.1.4
-# (68bc26b7da1990ce10ffecfbc1e09eb13aa5d824).
-diff --git a/packages/app/src/session/revert.ts b/packages/app/src/session/revert.ts
-index ca79e16..8d8f8e5 100644
---- a/packages/app/src/session/revert.ts
-+++ b/packages/app/src/session/revert.ts
-@@ -64,8 +64,10 @@ export function createSessionRevert(input: {
+# 0005: non-reviving cancellation and parked-owner settlement.
+# Cancelled subagent/shell notices carry resume:false and do not wake or poke their owner;
+# they clear the last marker and ask SessionExecution.settleWaitingIfIdle to terminalize a
+# parked waiting owner. Also updates restart recovery, TUI undo/revert/prompt callers to pass
+# cancelBackground, and the non-revival/settlement/quiet-cancel tests. Regenerated against
+# opencode v2.6.7 (e78283a2217c8c7501c5b45a4687ab1781f8e8c2).
+diff --git a/packages/core/src/session/execution/restart.ts b/packages/core/src/session/execution/restart.ts
+index adf22510..60fcb3f8 100644
+--- a/packages/core/src/session/execution/restart.ts
++++ b/packages/core/src/session/execution/restart.ts
+@@ -68,7 +68,7 @@ export interface Options {
  
-     // Interrupt acknowledges before the execution settles, and staging a busy Session fails. The
-     // local status can lag the server either way, so always settle first; both are idle no-ops.
-+    // Cancel durable background work too: a Session parked in `waiting` has no foreground turn
-+    // to interrupt, and leaving its work running would let it resume after the revert.
-     // Like the TUI, stop at the first failure instead of waiting on work that was never interrupted.
--    if (!(await request(() => server.api.session.interrupt({ sessionID })))) return
-+    if (!(await request(() => server.api.session.interrupt({ sessionID, cancelBackground: true })))) return
+ const DEFAULT_MAX_ATTEMPTS = 10
  
-     if (!(await request(() => server.api.session.wait({ sessionID })))) return
+-type Notices = Pick<Session.Interface, "synthetic">
++type Notices = Pick<Session.Interface, "synthetic" | "settleWaitingIfIdle">
  
-diff --git a/packages/core/src/session.ts b/packages/core/src/session.ts
-index 332661f..237be09 100644
---- a/packages/core/src/session.ts
-+++ b/packages/core/src/session.ts
-@@ -232,6 +232,8 @@ export interface Interface {
-     sessionID: SessionSchema.ID,
-     options?: { readonly resume?: boolean; readonly cancelBackground?: boolean },
-   ) => Effect.Effect<boolean>
-+  /** Settles a Session parked in `waiting` once no durable background work remains, without starting a turn. */
-+  readonly settleWaitingIfIdle: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
-   readonly synthetic: (
-     input: Parameters<Session.Handle["synthetic"]>[0] & { sessionID: SessionSchema.ID },
-   ) => ReturnType<Session.Handle["synthetic"]>
-@@ -497,6 +499,7 @@ const layer = Layer.effect(
-       resume: (sessionID) => sessions.forSession(sessionID).resume(),
-       synthetic: (input) => sessions.forSession(input.sessionID).synthetic(input),
-       interrupt: (sessionID, options) => sessions.forSession(sessionID).interrupt(options),
-+      settleWaitingIfIdle: execution.settleWaitingIfIdle,
-       revert: {
-         stage: (input) => sessions.forSession(input.sessionID).revert.stage(input),
-         clear: (sessionID) => sessions.forSession(sessionID).revert.clear(),
-diff --git a/packages/core/src/session/execution.ts b/packages/core/src/session/execution.ts
-index b6f37c4..77c385c 100644
---- a/packages/core/src/session/execution.ts
-+++ b/packages/core/src/session/execution.ts
-@@ -40,6 +40,12 @@ export interface Interface {
-       readonly cancelBackground?: boolean
-     },
-   ) => Effect.Effect<boolean>
-+  /**
-+   * Settles a Session parked in `waiting` once no durable background work remains.
-+   * Publishes exactly one interrupted terminal and releases the execution claim; it does
-+   * not start a turn. Returns whether this call settled the Session.
-+   */
-+  readonly settleWaitingIfIdle: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
-   /** Resolves once this process owns no active execution for the Session. Returns immediately when idle and never starts work. */
-   readonly awaitIdle: (sessionID: SessionSchema.ID) => Effect.Effect<void>
- }
-@@ -115,16 +121,25 @@ export const layer = Layer.effect(
-     // `Service.interrupt` runs and consumed by whichever settlement path handles it: the
-     // coordinator's settled hook for a live turn, or the parked-Session branch of `interrupt`.
-     const cancelBackgroundOnInterrupt = new Set<SessionSchema.ID>()
-+    // Sessions parked in `waiting`: a turn settled with durable background markers still
-+    // outstanding, so the claim is held without an execution. Once the last marker clears
-+    // (for example a cancelled child's notice) nothing else publishes their terminal, so
-+    // `settleWaitingIfIdle` finishes them explicitly.
-+    const waiting = new Set<SessionSchema.ID>()
-     // Late-bound so the settled hook can stop a subagent child without depending on the
-     // coordinator binding that is still being constructed below.
-     const interruptChild = (sessionID: SessionSchema.ID): Effect.Effect<boolean> =>
-       coordinator.interrupt(sessionID, "user")
-     const coordinator = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
-       started: (sessionID) =>
--        reportLifecycle(
--          sessionID,
--          bus.publish(SessionEvent.Execution.Started, { sessionID }, claimOnCommit(sessionID)),
--        ),
-+        Effect.suspend(() => {
-+          // A fresh execution is no longer parked: its terminal will settle it.
-+          waiting.delete(sessionID)
-+          return reportLifecycle(
-+            sessionID,
-+            bus.publish(SessionEvent.Execution.Started, { sessionID }, claimOnCommit(sessionID)),
-+          )
-+        }),
-       drain: (sessionID, force, promotable) => drain(sessionID, force, undefined, promotable),
-       // One terminal observation per busy period, covering every coalesced drain.
-       settled: (sessionID, exit, reason) =>
-@@ -143,13 +158,16 @@ export const layer = Layer.effect(
-                 // and keep the execution claim on purpose — the turn is still in flight. The
-                 // preserved claim is what the boot sweep resumes after recovering durable
-                 // background markers (session/execution/restart.ts).
-+                waiting.add(sessionID)
-                 yield* bus.publish(SessionStatusEvent.Status, { sessionID, status: { type: "waiting" } })
-                 return
-               }
-+              waiting.delete(sessionID)
-               yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID }, releaseOnCommit(sessionID))
-               return
-             }
-             if (outcome.type === "interrupted") {
-+              waiting.delete(sessionID)
-               // Deliberate stops release the claim; shutdown keeps it for restart continuity.
-               if (outcome.reason !== "shutdown") yield* jobs.cancel(sessionID)
-               // Cancelling durable background work is opt-in: a default foreground-only
-@@ -171,6 +189,7 @@ export const layer = Layer.effect(
-               )
-               return
-             }
-+            waiting.delete(sessionID)
-             yield* bus.publish(
-               SessionEvent.Execution.Failed,
-               {
-@@ -183,6 +202,23 @@ export const layer = Layer.effect(
+ /** The data an execute call saves: the run its snapshot and remote work are keyed by. */
+ const CodeModeRunData = Schema.Struct({ runID: Schema.String })
+@@ -295,6 +295,9 @@ export const layer = (options?: Options) =>
+           )
+         if (!delivered) return delivered
+         yield* jobs.completeBackground(background.notificationID)
++        // A cancelled recovery notice does not wake its owner; settle a parked owner if it was
++        // the last marker (an in-process sweep can share the execution's waiting set).
++        if (background.status === "cancelled") yield* notices.settleWaitingIfIdle(recovery.sessionID)
+         return delivered
+       })
+ 
+@@ -1206,9 +1209,13 @@ export const layer = (options?: Options) =>
+           // so a reattached tool finishing mid-sweep cannot start its owner before its resume was counted.
+           const notices: Notices = {
+             synthetic: SessionSynthetic.make(store, inbox, deferredPoke),
++            settleWaitingIfIdle: execution.settleWaitingIfIdle,
+           }
+           // Reports settled before the crash still reach an abandoned parent's inbox, without waking it.
+-          const quiet: Notices = { synthetic: (input) => notices.synthetic({ ...input, resume: false }) }
++          const quiet: Notices = {
++            synthetic: (input) => notices.synthetic({ ...input, resume: false }),
++            settleWaitingIfIdle: execution.settleWaitingIfIdle,
++          }
+           yield* Effect.gen(function* () {
+             const recoverable = Effect.fnUntraced(function* (background: Job.Background) {
+               return (yield* jobs.get(background.id))?.status !== "running"
+diff --git a/packages/core/src/session/execution/subagent-report.ts b/packages/core/src/session/execution/subagent-report.ts
+index 45beb9a8..4195f44c 100644
+--- a/packages/core/src/session/execution/subagent-report.ts
++++ b/packages/core/src/session/execution/subagent-report.ts
+@@ -233,12 +233,17 @@ export const make = (deps: Deps) => {
+     options?: { readonly poke?: boolean },
+   ) {
+     const parentID = report.recovery.parentSessionID
++    const cancelled = report.status === "cancelled"
++    // A cancelled report clears its marker without settling the parent's parked turn here.
++    const acknowledge = deps.jobs.completeBackground(report.notificationID).pipe(
++      Effect.andThen(cancelled ? deps.settleWaitingIfIdle(parentID) : Effect.void),
++    )
+     if (
+       !(yield* deps.store.get(parentID)) ||
+       CodeModeAgents.isStopping(report.recovery.childSessionID) ||
+       (yield* hasInactiveWorkerAncestor(parentID))
+     ) {
+-      yield* deps.jobs.completeBackground(report.notificationID)
++      yield* acknowledge
+       return
+     }
+     const unhold = Effect.gen(function* () {
+@@ -261,8 +266,10 @@ export const make = (deps: Deps) => {
+                 }),
+                 delivery: "steer",
+               },
+-              wake: true,
++              // Cancelled reports are admitted for context but must not ring or wake the parent.
++              wake: notice.resume !== false && !cancelled,
+             }),
++          settleWaitingIfIdle: deps.settleWaitingIfIdle,
+         },
+         deps.jobs,
+         report,
+@@ -281,18 +288,12 @@ export const make = (deps: Deps) => {
          ),
-     })
+         // The parent may be deleted in the microsecond after the read above. Treat a missing parent
+         // as acknowledged work (catch both typed NotFoundError from admission and any residual defect).
+-        Effect.catchTag("Session.NotFoundError", () =>
+-          deps.jobs.completeBackground(report.notificationID).pipe(Effect.as(false)),
+-        ),
++        Effect.catchTag("Session.NotFoundError", () => acknowledge.pipe(Effect.as(false))),
+         Effect.catchDefect((defect) =>
+           deps.store
+             .get(parentID)
+             .pipe(
+-              Effect.flatMap((parent) =>
+-                parent === undefined
+-                  ? deps.jobs.completeBackground(report.notificationID).pipe(Effect.as(false))
+-                  : Effect.die(defect),
+-              ),
++              Effect.flatMap((parent) => (parent === undefined ? acknowledge.pipe(Effect.as(false)) : Effect.die(defect))),
+             ),
+         ),
+       )
+@@ -300,7 +301,7 @@ export const make = (deps: Deps) => {
+       // Stateless: a stop that raced the admission silenced the doorbell, so this cannot revive the
+       // parent, busy or idle. A reverted parent's doorbell stays muted until the revert clears.
+       const parent = yield* deps.store.get(parentID)
+-      if (parent && !parent.revert && options?.poke !== false && !(yield* hasInactiveWorkerAncestor(parentID)))
++      if (parent && !cancelled && !parent.revert && options?.poke !== false && !(yield* hasInactiveWorkerAncestor(parentID)))
+         yield* deps.poke(parentID)
+     }).pipe(Effect.ensuring(unhold))
+   })
+@@ -332,10 +333,14 @@ export const make = (deps: Deps) => {
+         (yield* hasInactiveWorkerAncestor(parent.id))
+       ) {
+         held.delete(sessionID)
++        parked.delete(sessionID)
+         if (jobState.mode === "background") {
+           yield* deps.jobs.deleteBackgroundRow(jobState.notificationID)
+           yield* deps.jobs.completeBackground(jobState.notificationID)
+         }
++        // A suppressed cancelled report still releases its marker: a parked parent whose last
++        // marker this was needs its interrupted terminal.
++        if (options.outcome === "cancelled" && parent) yield* deps.settleWaitingIfIdle(parent.id)
+         return
+       }
+       const resolved =
+@@ -390,7 +395,7 @@ export const make = (deps: Deps) => {
+     options?: { readonly restart?: boolean; readonly poke?: () => boolean },
+   ) {
+     // A waiting-parked report is finished by its session's own settlement or interruption, not
+-    // by the held-report recheck.
++    // by the held-report recheck; quiet cancellation clearing its last marker settles it instead.
+     if (parked.has(sessionID)) return
+     const record = held.get(sessionID)
+     if (!record || CodeModeAgents.isStopping(sessionID)) return
+@@ -467,9 +472,13 @@ export const make = (deps: Deps) => {
+     )
+     if (!report) {
+       yield* stopTree
++      // A parked waiting child whose idle job was cancelled still needs its own interrupted
++      // terminal and claim release.
++      yield* deps.settleWaitingIfIdle(sessionID)
+       return
+     }
+     yield* settleHeldReport(sessionID, record, { outcome: "cancelled", stopTree })
++    yield* deps.settleWaitingIfIdle(sessionID)
+   })
  
-+    // A Session parked in `waiting` has no execution whose settled hook could publish its
-+    // terminal. When its last durable background marker clears, this finishes the parked
-+    // turn: exactly one interrupted terminal and the claim release, with no new turn.
-+    const settleWaitingIfIdle = (sessionID: SessionSchema.ID): Effect.Effect<boolean> =>
-+      Effect.gen(function* () {
-+        if (!waiting.has(sessionID)) return false
-+        if (yield* coordinator.isActive(sessionID)) return false
-+        if (yield* jobs.awaiting(sessionID)) return false
-+        waiting.delete(sessionID)
-+        yield* bus.publish(
-+          SessionEvent.Execution.Interrupted,
-+          { sessionID, reason: "user" },
-+          releaseOnCommit(sessionID),
-+        )
-+        return true
-+      })
-+
-     return Service.of({
-       active: coordinator.active,
-       isActive: coordinator.isActive,
-@@ -215,12 +251,17 @@ export const layer = Layer.effect(
-                 yield* Effect.forEach(pending, (job) => jobs.completeBackground(job.notificationID), {
-                   discard: true,
-                 })
-+                waiting.delete(sessionID)
-                 yield* bus.publish(
-                   SessionEvent.Execution.Interrupted,
-                   { sessionID, reason: "user" },
-                   releaseOnCommit(sessionID),
-                 )
-                 handled = true
-+              } else if (yield* settleWaitingIfIdle(sessionID)) {
-+                // The last marker already cleared (its cancellation notice was admitted), so
-+                // the parked turn only needs its missing terminal and claim release.
-+                handled = true
-               }
-             }
-             // No execution was interrupted, so no settled hook will consume the opt-in.
-@@ -243,6 +284,7 @@ export const layer = Layer.effect(
-         }),
-       resume: coordinator.run,
-       wake: coordinator.wake,
-+      settleWaitingIfIdle,
-       awaitIdle: coordinator.awaitIdle,
-     })
-   }),
-@@ -263,6 +305,7 @@ export const noopLayer = Layer.succeed(
-     resume: () => Effect.void,
-     wake: () => Effect.void,
-     interrupt: () => Effect.succeed(false),
-+    settleWaitingIfIdle: () => Effect.succeed(false),
-     awaitIdle: () => Effect.void,
-   }),
- )
+   const prepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, outcome: SettleOutcome) {
 diff --git a/packages/core/src/session/subagent-completion.ts b/packages/core/src/session/subagent-completion.ts
-index dbd690c..27be4dc 100644
+index 9e17daf3..53adbbaf 100644
 --- a/packages/core/src/session/subagent-completion.ts
 +++ b/packages/core/src/session/subagent-completion.ts
-@@ -47,7 +47,7 @@ export const finalText = Effect.fnUntraced(function* (input: {
- })
+@@ -19,7 +19,10 @@ export interface SyntheticSession<E = never> {
+     readonly text: string
+     readonly description?: string
+     readonly metadata?: SessionSchema.Metadata
++    readonly resume?: boolean
+   }) => Effect.Effect<unknown, E>
++  /** Settles a Session parked in `waiting` once no durable background work remains. */
++  readonly settleWaitingIfIdle: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
+ }
  
- export const deliver = Effect.fnUntraced(function* (
--  sessions: Pick<Session.Interface, "synthetic">,
-+  sessions: Pick<Session.Interface, "synthetic" | "settleWaitingIfIdle">,
-   jobs: Pick<Job.Interface, "completeBackground">,
-   input: Pick<Job.Info, "status" | "output" | "error" | "notificationID"> & {
-     recovery: Extract<Job.Recovery, { kind: "subagent" }>
-@@ -65,10 +65,16 @@ export const deliver = Effect.fnUntraced(function* (
+ export function text(message: SessionMessage.Info | undefined) {
+@@ -97,6 +100,9 @@ export const deliver = Effect.fnUntraced(function* <E>(
    yield* sessions.synthetic({
      ...(input.notificationID ? { id: input.notificationID } : {}),
      sessionID: recovery.parentSessionID,
--    ...(input.resume === false ? { resume: false } : {}),
 +    // A cancelled child is admitted for context, but only a real completion or failure
 +    // should revive the parent; cancellation is the parent's own abort taking effect.
-+    ...(input.resume === false || input.status === "cancelled" ? { resume: false } : {}),
++    ...(input.status === "cancelled" ? { resume: false } : {}),
      description: recovery.description,
-     text: `<subagent sessionID="${recovery.childSessionID}" state="${input.status}" description="${recovery.description}">\n${text}\n</subagent>`,
+     text: BackgroundResult.render(
+       `kind="subagent" sessionID="${recovery.childSessionID}" state="${state}" description="${recovery.description}"`,
+@@ -105,4 +111,8 @@ export const deliver = Effect.fnUntraced(function* <E>(
      metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
    })
    if (input.notificationID) yield* jobs.completeBackground(input.notificationID)
@@ -203,75 +180,79 @@ index dbd690c..27be4dc 100644
 +  if (input.status === "cancelled") yield* sessions.settleWaitingIfIdle(recovery.parentSessionID)
  })
 diff --git a/packages/core/src/tool/plugin/shell.ts b/packages/core/src/tool/plugin/shell.ts
-index af454a7..156af04 100644
+index ffe6c006..453ec36a 100644
 --- a/packages/core/src/tool/plugin/shell.ts
 +++ b/packages/core/src/tool/plugin/shell.ts
-@@ -174,6 +174,9 @@ export const Plugin = {
-           ...(info.notificationID ? { id: info.notificationID } : {}),
-           sessionID,
-           description: command,
-+          // A cancelled job's notice is still admitted, but it must not revive an idle
-+          // owner: only a real completion (or failure) is worth a new model turn.
-+          ...(info.status === "cancelled" ? { resume: false } : {}),
-           ...ShellResult.notification({
-             jobID: id,
-             shellID,
-@@ -184,6 +187,9 @@ export const Plugin = {
-           }),
-         })
-         if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
-+        // A cancelled shell's notice does not resume its owner. If it was the owner's last
-+        // durable marker, settle the parked `waiting` turn that nothing else will terminalize.
-+        if (info.status === "cancelled") yield* sessions.settleWaitingIfIdle(sessionID)
-       },
-       Effect.forkIn(scope, { startImmediately: true }),
-     )
-diff --git a/packages/core/src/tool/plugin/subagent.ts b/packages/core/src/tool/plugin/subagent.ts
-index 0ff32a5..1d0a700 100644
---- a/packages/core/src/tool/plugin/subagent.ts
-+++ b/packages/core/src/tool/plugin/subagent.ts
-@@ -233,7 +233,7 @@ export const Plugin = {
+@@ -235,7 +235,7 @@ const backgroundResult = (info: ShellSchema.Info, now: number, timeout?: number)
  
-               const result = yield* jobs.block({ id: child.id, sessionID: context.sessionID }).pipe(
-                 Effect.onInterrupt(() =>
--                  Effect.all([sessions.interrupt(child.id), jobs.cancel(child.id)], {
-+                  Effect.all([sessions.interrupt(child.id, { cancelBackground: true }), jobs.cancel(child.id)], {
-                     discard: true,
-                   }),
-                 ),
+ // Tells the session how a background command ended, once its job settles.
+ const notify = Effect.fnUntraced(function* (
+-  sessions: Pick<Session.Interface, "synthetic">,
++  sessions: Pick<Session.Interface, "synthetic" | "settleWaitingIfIdle">,
+   jobs: Job.Interface,
+   input: {
+     readonly sessionID: SessionSchema.ID
+@@ -250,14 +250,16 @@ const notify = Effect.fnUntraced(function* (
+ ) {
+   const info = (yield* jobs.wait({ id: input.id })).info
+   if (!info || info.status === "running") return
++  const cancelled = info.status === "cancelled"
+   // Worker teardown (`cancelSession`) cancels jobs without emitting cancel notices.
+-  if (input.worker && info.status === "cancelled" && !(yield* jobs.isCancelled(input.id))) return
++  if (input.worker && cancelled && !(yield* jobs.isCancelled(input.id))) return
+   if (
+     CodeModeAgents.isStopping(input.sessionID) ||
+     (input.worker && !CodeModeAgents.isOpenWorker(input.sessionID)) ||
+     (input.isClosed !== undefined && (yield* input.isClosed()))
+   ) {
+     if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
++    if (cancelled) yield* sessions.settleWaitingIfIdle(input.sessionID)
+     return yield* input.release
+   }
+   const output = info.status === "completed" ? yield* Deferred.await(input.settled) : undefined
+@@ -268,7 +270,9 @@ const notify = Effect.fnUntraced(function* (
+       ...(info.notificationID ? { id: info.notificationID } : {}),
+       sessionID: input.sessionID,
+       description: input.command,
+-      ...(input.worker ? { resume: false } : {}),
++      // A cancelled job's notice is still admitted, but it must not revive an idle owner:
++      // only a real completion (or failure) is worth a new model turn.
++      ...(input.worker || cancelled ? { resume: false } : {}),
+       ...ShellResult.notification({
+         jobID: input.id,
+         shellID: input.shellID,
+@@ -280,6 +284,9 @@ const notify = Effect.fnUntraced(function* (
+     })
+     .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
+   if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
++  // A cancelled shell's notice does not resume its owner. If it was the owner's last durable
++  // marker, settle the parked `waiting` turn that nothing else will terminalize.
++  if (cancelled) yield* sessions.settleWaitingIfIdle(input.sessionID)
+   // The session has the result, so the shell no longer needs to outlive the exited cap.
+   yield* input.release
+ })
+@@ -384,7 +391,7 @@ const reattached = new WeakMap<Job.Interface, Set<ShellSchema.ID>>()
+ export const reattach = Effect.fnUntraced(function* (input: {
+   readonly shell: Shell.Interface
+   readonly jobs: Job.Interface
+-  readonly sessions: Pick<Session.Interface, "synthetic">
++  readonly sessions: Pick<Session.Interface, "synthetic" | "settleWaitingIfIdle">
+   readonly sessionID: SessionSchema.ID
+   readonly info: ShellSchema.Info
+   // The job's existing durable row, if the previous server had backgrounded it.
 diff --git a/packages/core/test/session-execution.test.ts b/packages/core/test/session-execution.test.ts
-index 46e1674..63398e3 100644
+index 68e94c6d..d9c55a9a 100644
 --- a/packages/core/test/session-execution.test.ts
 +++ b/packages/core/test/session-execution.test.ts
-@@ -21,6 +21,7 @@ import { SessionStatusEvent } from "@opencode/schema/session-status-event"
- import { SessionInbox } from "@opencode/core/session/inbox"
- import { SessionMessage } from "@opencode/core/session/message"
- import { SessionRunner } from "@opencode/core/session/runner/index"
+@@ -24,6 +24,7 @@ import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
+ import { CodeModeSnapshots } from "@opencode/core/codemode/snapshots"
+ import { SessionRestart } from "@opencode/core/session/execution/restart"
+ import { SessionEvent } from "@opencode/core/session/event"
 +import { SubagentCompletion } from "@opencode/core/session/subagent-completion"
- import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
- import { SessionStore } from "@opencode/core/session/store"
- import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Scope } from "effect"
-@@ -157,7 +158,7 @@ describe("SessionExecution lifecycle", () => {
-     }),
-   )
- 
--  it.effect("does not resume a user-cancelled background child whose notification was not admitted", () =>
-+  it.effect("admits a user-cancelled background child's notice without reviving the parent", () =>
-     Effect.gen(function* () {
-       const database = yield* Database.Service
-       const parent = Session.ID.make("ses_cancelled_background_parent")
-@@ -209,7 +210,9 @@ describe("SessionExecution lifecycle", () => {
-       )
-       yield* Context.get(restarted, SessionRestart.Service).resumeSuspendedSessions
-       yield* Context.get(restarted, SessionExecution.Service).awaitIdle(parent)
--      expect(drained).toEqual([parent])
-+      // The cancelled notice is admitted for context, but cancellation must not revive the
-+      // parent: only a real completion or failure wakes an idle owner.
-+      expect(drained).toEqual([])
-       expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
-         { payload: { text: expect.stringContaining("Subagent cancelled"), metadata: { state: "cancelled" } } },
-       ])
-@@ -217,6 +220,41 @@ describe("SessionExecution lifecycle", () => {
+ import { SessionStatusEvent } from "@opencode/schema/session-status-event"
+ import { SessionInbox } from "@opencode/core/session/inbox"
+ import { SessionDoorbell } from "@opencode/core/session/doorbell"
+@@ -297,6 +298,42 @@ describe("SessionExecution lifecycle", () => {
      }),
    )
  
@@ -279,6 +260,7 @@ index 46e1674..63398e3 100644
 +    Effect.gen(function* () {
 +      const database = yield* Database.Service
 +      const parent = Session.ID.make("ses_subagent_notice_parent")
++      const child = Session.ID.make("ses_subagent_notice_child")
 +      yield* seedSessions(database, [parent])
 +
 +      const drained: Session.ID[] = []
@@ -293,7 +275,7 @@ index 46e1674..63398e3 100644
 +      const recovery = {
 +        kind: "subagent" as const,
 +        parentSessionID: parent,
-+        childSessionID: Session.ID.make("ses_subagent_notice_child"),
++        childSessionID: child,
 +        agent: "general",
 +        description: "Cancelled inspection",
 +      }
@@ -310,10 +292,10 @@ index 46e1674..63398e3 100644
 +    }),
 +  )
 +
-   it.effect("starts every claimed execution without waiting for earlier drains to finish", () =>
+   it.effect("reports waiting while a background job is outstanding, resumes on a notice, and terminates cleanly", () =>
      Effect.gen(function* () {
        const database = yield* Database.Service
-@@ -511,6 +549,159 @@ describe("SessionExecution lifecycle", () => {
+@@ -370,6 +407,85 @@ describe("SessionExecution lifecycle", () => {
      }),
    )
  
@@ -338,8 +320,6 @@ index 46e1674..63398e3 100644
 +      const marker = yield* jobs.background(child)
 +      if (!marker?.notificationID) return yield* Effect.die("expected background marker")
 +
-+      // Record every execution lifecycle event, not just terminals, so a successor turn
-+      // after the terminal would be visible as a second `started`.
 +      const observed: string[] = []
 +      const waiting = yield* Deferred.make<void>()
 +      yield* bus.listen((event) =>
@@ -366,19 +346,16 @@ index 46e1674..63398e3 100644
 +      const context = yield* buildExecution(scope, () => Effect.void)
 +      const execution = Context.get(context, SessionExecution.Service)
 +      const sessions = Context.get(context, Session.Service)
-+      yield* execution.resume(parent).pipe(Effect.forkScoped)
++      yield* execution.resume(parent).pipe(Effect.forkIn(scope))
 +      yield* Deferred.await(waiting)
 +      yield* execution.awaitIdle(parent)
 +
-+      // The parent turn settled with the child's durable marker outstanding: parked in
-+      // `waiting`, claim held, no active execution.
 +      expect(observed).toEqual([SessionEvent.Execution.Started.type, SessionStatusEvent.Status.type])
 +      expect((yield* claims(database))[parent]).toBe(true)
-+      expect(yield* jobs.awaiting(parent)).toBe(true)
 +      expect(yield* execution.isActive(parent)).toBe(false)
 +
-+      // Cancellation admission: the child's notice is admitted without resuming the parent,
-+      // and acknowledging the marker leaves the parked turn with no other owner of its terminal.
++      // A non-resuming cancelled notice is admitted but leaves the parked turn without a terminal;
++      // clearing the last marker settles it with exactly one interrupted terminal and no new turn.
 +      yield* jobs.cancel(child)
 +      yield* SubagentCompletion.deliver(sessions, jobs, {
 +        status: "cancelled",
@@ -392,187 +369,136 @@ index 46e1674..63398e3 100644
 +        SessionStatusEvent.Status.type,
 +        SessionEvent.Execution.Interrupted.type,
 +      ])
-+      expect(yield* jobs.awaiting(parent)).toBe(false)
++      expect(yield* jobs.unacknowledgedBackground).toEqual([])
 +      expect((yield* claims(database))[parent]).toBe(false)
 +      expect(yield* execution.isActive(parent)).toBe(false)
-+      // Settlement must not start a turn: no `started` after the single terminal.
 +      expect(observed.filter((type) => type === SessionEvent.Execution.Started.type)).toHaveLength(1)
 +      expect(observed).not.toContain(SessionEvent.Execution.Succeeded.type)
 +      expect(observed).not.toContain(SessionEvent.Execution.Failed.type)
 +    }),
 +  )
 +
-+  it.effect("settles a waiting Session with no pending markers on a background-cancelling interrupt", () =>
-+    Effect.gen(function* () {
-+      const database = yield* Database.Service
-+      const bus = yield* Bus.Service
-+      const jobs = yield* Job.Service
-+      const sessionID = Session.ID.make("ses_interrupt_waiting_no_markers")
-+      yield* seedSessions(database, [sessionID])
-+
-+      const shell = yield* jobs.start({
-+        id: "sh_interrupt_waiting_no_markers",
-+        type: "shell",
-+        title: "sleep",
-+        recovery: {
-+          kind: "shell",
-+          sessionID,
-+          shellID: "sh_interrupt_waiting_no_markers",
-+          command: "sleep",
-+        },
-+        run: Effect.never,
-+      })
-+      const marker = yield* jobs.background(shell.id)
-+      if (!marker?.notificationID) return yield* Effect.die("expected background marker")
-+
-+      const observed: string[] = []
-+      const waiting = yield* Deferred.make<void>()
-+      yield* bus.listen((event) =>
-+        Effect.suspend(() => {
-+          const data = event.data as { sessionID?: string; status?: { type?: string } }
-+          if (data.sessionID !== sessionID) return Effect.void
-+          if (
-+            event.type !== SessionEvent.Execution.Interrupted.type &&
-+            event.type !== SessionStatusEvent.Status.type
-+          )
-+            return Effect.void
-+          observed.push(event.type)
-+          if (event.type === SessionStatusEvent.Status.type && data.status?.type === "waiting")
-+            return Deferred.succeed(waiting, undefined).pipe(Effect.asVoid)
-+          return Effect.void
-+        }),
-+      )
-+
-+      const scope = yield* Scope.make()
-+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-+      const context = yield* buildExecution(scope, () => Effect.void)
-+      const execution = Context.get(context, SessionExecution.Service)
-+      yield* execution.resume(sessionID).pipe(Effect.forkScoped)
-+      yield* Deferred.await(waiting)
-+      yield* execution.awaitIdle(sessionID)
-+
-+      // Clear the last marker without publishing anything, as a non-resuming notice would.
-+      yield* jobs.completeBackground(marker.notificationID)
-+      expect(yield* jobs.awaiting(sessionID)).toBe(false)
-+      expect((yield* claims(database))[sessionID]).toBe(true)
-+      expect(yield* execution.isActive(sessionID)).toBe(false)
-+
-+      // A plain interrupt stays a foreground-only no-op for a parked Session.
-+      expect(yield* execution.interrupt(sessionID)).toBeFalse()
-+      expect(observed).toEqual([SessionStatusEvent.Status.type])
-+
-+      // The background-cancelling interrupt has no markers left to cancel, but must still
-+      // publish the parked turn's missing terminal and release its claim.
-+      expect(yield* execution.interrupt(sessionID, { cancelBackground: true })).toBeTrue()
-+      expect(observed).toEqual([SessionStatusEvent.Status.type, SessionEvent.Execution.Interrupted.type])
-+      expect((yield* claims(database))[sessionID]).toBe(false)
-+      expect(yield* execution.isActive(sessionID)).toBe(false)
-+    }),
-+  )
-+
-   it.effect("interrupts a running turn but leaves background work by default", () =>
+   it.effect("settles a waiting Session with no pending markers on a background-cancelling interrupt", () =>
      Effect.gen(function* () {
        const database = yield* Database.Service
-@@ -1599,6 +1790,9 @@ function buildExecution(
-             sessions
-               .synthetic({ ...input, resume: false })
-               .pipe(Effect.tap(() => (input.resume === false ? Effect.void : execution.wake(input.sessionID)))),
-+          // Route settlement at the execution instance this harness owns, mirroring the
-+          // production Session layer, rather than the outer harness's instance.
-+          settleWaitingIfIdle: execution.settleWaitingIfIdle,
-         })
-       }),
-     )
-diff --git a/packages/core/test/session-owned.test.ts b/packages/core/test/session-owned.test.ts
-index 327071b..4e4a2a5 100644
---- a/packages/core/test/session-owned.test.ts
-+++ b/packages/core/test/session-owned.test.ts
-@@ -105,6 +105,7 @@ const setup = Effect.fnUntraced(function* (options?: {
-       }),
-     awaitIdle: () => Effect.void,
-     interrupt: () => Effect.succeed(false),
-+    settleWaitingIfIdle: () => Effect.succeed(false),
-     wake: (id) =>
-       Effect.gen(function* () {
-         const pending = yield* SessionInbox.list(database.db, id)
-@@ -636,6 +637,7 @@ describe("Session-owned handles", () => {
-             }),
-           wake: coordinator.wake,
-           awaitIdle: coordinator.awaitIdle,
-+          settleWaitingIfIdle: () => Effect.succeed(false),
-           interrupt: (id, options) =>
-             Effect.sync(() => void interrupts.push({ sessionID: id, options })).pipe(
-               Effect.andThen(coordinator.interrupt(id)),
-diff --git a/packages/core/test/session-prompt.test.ts b/packages/core/test/session-prompt.test.ts
-index d6a2018..07c5b4b 100644
---- a/packages/core/test/session-prompt.test.ts
-+++ b/packages/core/test/session-prompt.test.ts
-@@ -59,6 +59,7 @@ const execution = Layer.succeed(
-       Effect.sync(() => {
-         wakeCalls.push(sessionID)
-       }),
-+    settleWaitingIfIdle: () => Effect.succeed(false),
-     awaitIdle: () => Effect.void,
-   }),
- )
-diff --git a/packages/core/test/session-remove.test.ts b/packages/core/test/session-remove.test.ts
-index c609d7a..d664dba 100644
---- a/packages/core/test/session-remove.test.ts
-+++ b/packages/core/test/session-remove.test.ts
-@@ -37,6 +37,7 @@ const recordingExecution = Layer.succeed(
-         interrupts.push({ sessionID, options })
-         return false
-       }),
-+    settleWaitingIfIdle: () => Effect.succeed(false),
-     awaitIdle: () => Effect.void,
-   }),
- )
-diff --git a/packages/core/test/session-runner-recorded.test.ts b/packages/core/test/session-runner-recorded.test.ts
-index dd39069..db41bdb 100644
---- a/packages/core/test/session-runner-recorded.test.ts
-+++ b/packages/core/test/session-runner-recorded.test.ts
-@@ -123,6 +123,7 @@ const execution = (llmClient: Layer.Layer<LLMClientService>) =>
-         resume: coordinator.run,
-         wake: coordinator.wake,
-         interrupt: (sessionID) => coordinator.interrupt(sessionID),
-+        settleWaitingIfIdle: () => Effect.succeed(false),
-         awaitIdle: coordinator.awaitIdle,
-       })
+@@ -664,7 +780,7 @@ describe("SessionExecution lifecycle", () => {
      }),
-diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/session-runner.test.ts
-index 3dfbe54..2b96eaf 100644
---- a/packages/core/test/session-runner.test.ts
-+++ b/packages/core/test/session-runner.test.ts
-@@ -455,6 +455,7 @@ const layer = Layer.unwrap(
-           resume: coordinator.run,
-           wake: coordinator.wake,
-           interrupt: (sessionID) => coordinator.interrupt(sessionID),
-+          settleWaitingIfIdle: () => Effect.succeed(false),
-           awaitIdle: coordinator.awaitIdle,
-         })
-       }),
-diff --git a/packages/core/test/session-shell.test.ts b/packages/core/test/session-shell.test.ts
-index 35c7248..88ebb3e 100644
---- a/packages/core/test/session-shell.test.ts
-+++ b/packages/core/test/session-shell.test.ts
-@@ -49,6 +49,7 @@ const executionLayer = Layer.effect(
-       isActive: coordinator.isActive,
-       resume: coordinator.run,
-       interrupt: (sessionID) => coordinator.interrupt(sessionID),
-+      settleWaitingIfIdle: () => Effect.succeed(false),
-       awaitIdle: coordinator.awaitIdle,
-       wake: (sessionID) =>
-         Effect.sync(() => control.wakes.push(sessionID)).pipe(Effect.andThen(coordinator.wake(sessionID))),
+   )
+ 
+-  it.effect("does not resume a user-cancelled background child whose notification was not admitted", () =>
++  it.effect("admits a user-cancelled background child's notice without reviving the parent", () =>
+     Effect.gen(function* () {
+       const database = yield* Database.Service
+       const parent = Session.ID.make("ses_cancelled_background_parent")
+@@ -749,9 +865,9 @@ describe("SessionExecution lifecycle", () => {
+       )
+       yield* Context.get(restarted, SessionRestart.Service).resumeSuspendedSessions
+       yield* Context.get(restarted, SessionExecution.Service).awaitIdle(parent)
+-      // The recovered report rang the doorbell while the parent was suspended; continuing its
+-      // interrupted turn keeps that doorbell, so a follow-up drain takes it.
+-      expect(drained).toEqual([parent, parent])
++      // The cancelled notice is admitted for context, but cancellation must not revive the
++      // parent: only a real completion or failure wakes an idle owner.
++      expect(drained).toEqual([])
+       expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+         { payload: { text: expect.stringContaining("Subagent cancelled"), metadata: { state: "cancelled" } } },
+       ])
+@@ -849,7 +965,8 @@ describe("SessionExecution lifecycle", () => {
+       yield* restart.resumeSuspendedSessions
+       yield* Context.get(context, SessionExecution.Service).awaitIdle(parent)
+       yield* restart.resumeSuspendedSessions
+-      expect(drained).toEqual([parent])
++      // The recovered cancelled notice no longer rings or wakes the parent.
++      expect(drained).toEqual([])
+       expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+         { payload: { metadata: { state: "cancelled" } } },
+       ])
+diff --git a/packages/core/test/subagent-completion.test.ts b/packages/core/test/subagent-completion.test.ts
+index a06a7de3..ff77997b 100644
+--- a/packages/core/test/subagent-completion.test.ts
++++ b/packages/core/test/subagent-completion.test.ts
+@@ -91,6 +91,7 @@ describe("SubagentCompletion", () => {
+             sent.push(input)
+             return input
+           }),
++        settleWaitingIfIdle: () => Effect.succeed(false),
+       }
+       const jobs = {
+         completeBackground: () => Effect.void,
+@@ -129,12 +130,18 @@ describe("SubagentCompletion", () => {
+       const notificationID = SessionMessage.ID.create()
+       const sent: SyntheticInput[] = []
+       const completed: SessionMessage.ID[] = []
++      const settled: SessionSchema.ID[] = []
+       const sessions: SubagentCompletion.SyntheticSession = {
+         synthetic: (input) =>
+           Effect.sync(() => {
+             sent.push(input)
+             return input
+           }),
++        settleWaitingIfIdle: (sessionID) =>
++          Effect.sync(() => {
++            settled.push(sessionID)
++            return false
++          }),
+       }
+       const jobs = {
+         completeBackground: (id: SessionMessage.ID) =>
+@@ -192,6 +199,10 @@ describe("SubagentCompletion", () => {
+         ].join("\n"),
+       )
+       expect(completed).toEqual([notificationID])
++      // Cancellation is the only status that does not resume its owner and asks it to settle.
++      expect(sent[2]?.resume).toBe(false)
++      expect(sent[1]?.resume).toBeUndefined()
++      expect(settled).toEqual([recovery.parentSessionID])
+     }),
+   )
+ 
+@@ -205,6 +216,7 @@ describe("SubagentCompletion", () => {
+             sent.push(input)
+             return input
+           }),
++        settleWaitingIfIdle: () => Effect.succeed(false),
+       }
+       const jobs = {
+         completeBackground: () => Effect.void,
+diff --git a/packages/core/test/subagent-idle-e2e.test.ts b/packages/core/test/subagent-idle-e2e.test.ts
+index 0e7f7cc7..c7db3d68 100644
+--- a/packages/core/test/subagent-idle-e2e.test.ts
++++ b/packages/core/test/subagent-idle-e2e.test.ts
+@@ -1015,9 +1015,17 @@ describe("subagent idle reports end to end", () => {
+         expect(yield* h.jobs.pendingBackground).toEqual([])
+         expect(yield* h.jobs.get(childID)).toBeUndefined()
+         expect(yield* h.database.db.select().from(JobTable).all().pipe(Effect.orDie)).toEqual([])
+-        const reports = yield* deliveredReports(h, h.parent.id)
+-        expect(reports).toHaveLength(1)
+-        expect(reports[0]!.metadata).toMatchObject({ source: "subagent", childID, state: "cancelled" })
++        // A cancelled child's notice is admitted without waking the idle parent, so it stays pending.
++        expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
++        const pending = (yield* h.sessions.inbox(h.parent.id)).filter(
++          (item) => item.type === "synthetic" && item.payload.metadata?.source === "subagent",
++        )
++        expect(pending).toHaveLength(1)
++        expect(pending[0]!.type === "synthetic" ? pending[0]!.payload.metadata : undefined).toMatchObject({
++          source: "subagent",
++          childID,
++          state: "cancelled",
++        })
+         expect(errors).toEqual([])
+       }).pipe(Effect.provide(Logger.layer([logger])))
+     },
 diff --git a/packages/core/test/subagent-lifetime.test.ts b/packages/core/test/subagent-lifetime.test.ts
-index 338fc31..beb709d 100644
+index 8b05b12a..3dbccac9 100644
 --- a/packages/core/test/subagent-lifetime.test.ts
 +++ b/packages/core/test/subagent-lifetime.test.ts
-@@ -124,11 +124,26 @@ describe("subagent observer lifetime", () => {
+@@ -128,11 +128,27 @@ describe("subagent observer lifetime", () => {
            if (outcome === "cancelled") yield* jobs.cancel(child.id)
            yield* gate.release
            yield* jobs.wait({ id: child.id })
 -          yield* llm.wait(2).pipe(Effect.timeout("2 seconds"))
-+          // A cancelled notice does not resume the child, so the parent never makes a second request.
++          yield* sessions.wait(child.id)
++          // A cancelled child is never resumed by its notice, so only its own request runs.
 +          yield* llm.wait(outcome === "cancelled" ? 1 : 2).pipe(Effect.timeout("2 seconds"))
            yield* sessions.wait(parent.id)
            const notices = (yield* sessions.context(parent.id)).filter((message) => message.type === "synthetic")
@@ -597,7 +523,7 @@ index 338fc31..beb709d 100644
            expect(yield* jobs.pendingBackground).toEqual([])
            yield* locations.invalidate(parent.location)
            yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(
-@@ -137,7 +152,8 @@ describe("subagent observer lifetime", () => {
+@@ -141,7 +157,8 @@ describe("subagent observer lifetime", () => {
            expect((yield* sessions.context(parent.id)).filter((message) => message.type === "synthetic")).toEqual(
              notices,
            )
@@ -607,31 +533,117 @@ index 338fc31..beb709d 100644
          }),
        20_000,
      )
+diff --git a/packages/core/test/subagent-report.test.ts b/packages/core/test/subagent-report.test.ts
+index c5940dfe..62d3f627 100644
+--- a/packages/core/test/subagent-report.test.ts
++++ b/packages/core/test/subagent-report.test.ts
+@@ -583,7 +583,7 @@ describe("SubagentReport under subagent_join", () => {
+       jobs,
+     ).stopTree
+ 
+-  it.effect("holds while non-persistent owned work runs, then delivers one terminal multi-turn report", () =>
++  it.effect("parks waiting while non-persistent owned work runs, then settles cancelled when quiet-cancelled", () =>
+     Effect.gen(function* () {
+       const database = yield* Database.Service
+       const jobs = yield* Job.Service
+@@ -610,41 +610,32 @@ describe("SubagentReport under subagent_join", () => {
+         stopTree: stopTreeFor(jobs, execution),
+       })
+       yield* execution.awaitIdle(child)
+-      // Deferred without claiming the report: claim released, job still running and not settling, no report yet.
+-      expect(yield* claimValue(database, child)).toBeNull()
++      // Parked waiting: claim held, job running, no report yet.
++      expect(yield* claimValue(database, child)).not.toBeNull()
+       expect((yield* jobs.get(child))?.status).toBe("running")
+-      expect((yield* jobs.currentGeneration(child))?.running).toBe(true)
+       expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+       expect((yield* jobs.pendingBackground).find((job) => job.id === child)).toMatchObject({ status: "running" })
+ 
+-      // A later turn while still blocked stays pinned to the original cursor.
++      // A later turn while still blocked stays parked.
+       yield* execution.wake(child)
+       yield* execution.awaitIdle(child)
+       expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+       expect((yield* jobs.get(child))?.status).toBe("running")
+ 
+-      // Quiet cancellation of the blocking job triggers the held ancestor recheck.
++      // Quiet cancellation of the blocking job clears the last marker: the parked child
++      // settles interrupted and reports its cancellation without reviving the parent.
+       yield* jobs.cancel(shell.id, { quiet: true })
+       const reports = yield* SessionInbox.list(database.db, parent)
+       expect(reports).toHaveLength(1)
+       const body = text(reports[0])
+-      expect(body).toBe(
+-        [
+-          `<background-result kind="subagent" sessionID="${child}" state="completed" description="Child audit">`,
+-          "Turn one final",
+-          "",
+-          "Turn two final",
+-          "</background-result>",
+-        ].join("\n"),
+-      )
++      expect(body).toContain('state="cancelled"')
++      expect(body).toContain("Subagent cancelled")
+       expect(body).not.toContain("Background work still running:")
+-      expect(body).not.toContain("Persistent work running:")
+-      expect(body).not.toContain('state="running"')
+-      expect(reports[0]).toMatchObject({ payload: { metadata: { state: "completed" } } })
+ 
+       yield* jobs.wait({ id: child })
+       expect(yield* jobs.get(child)).toBeUndefined()
+       expect(yield* jobs.pendingBackground).toEqual([])
++      expect(yield* claimValue(database, child)).toBeNull()
+     }),
+   )
+ 
+@@ -804,15 +795,17 @@ describe("SubagentReport under subagent_join", () => {
+       expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+       expect((yield* jobs.get(child))?.status).toBe("running")
+ 
+-      // Teardown cancelSession of the grandchild settles the child's held report.
++      // Teardown cancelSession of the grandchild clears the ancestor's last marker: the parked
++      // ancestor settles interrupted and reports cancellation.
+       yield* jobs.cancelSession(grandchild)
+       const reports = yield* SessionInbox.list(database.db, parent)
+       expect(reports).toHaveLength(1)
+-      expect(text(reports[0])).toContain('state="completed"')
+-      expect(text(reports[0])).toContain("Ancestor answer")
++      expect(text(reports[0])).toContain('state="cancelled"')
++      expect(text(reports[0])).toContain("Subagent cancelled")
+       expect(text(reports[0])).not.toContain('state="running"')
+       expect(yield* jobs.pendingBackground).toEqual([])
+       expect(yield* jobs.get(grandchildJob.id)).toBeUndefined()
++      expect(yield* claimValue(database, child)).toBeNull()
+     }),
+   )
+ 
+@@ -884,8 +877,8 @@ describe("SubagentReport under subagent_join", () => {
+       expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+       const reports = yield* SessionInbox.list(database.db, root)
+       expect(reports).toHaveLength(1)
+-      expect(text(reports[0])).toContain('state="completed"')
+-      expect(text(reports[0])).toContain("Parent answer")
++      expect(text(reports[0])).toContain('state="cancelled"')
++      expect(text(reports[0])).toContain("Subagent cancelled")
+       expect(text(reports[0])).toContain(`sessionID="${parent}"`)
+       yield* jobs.wait({ id: parent })
+       expect(yield* jobs.get(parent)).toBeUndefined()
 diff --git a/packages/core/test/tool-shell.test.ts b/packages/core/test/tool-shell.test.ts
-index f0fbf57..3cb6762 100644
+index 9697de2b..5f4243fa 100644
 --- a/packages/core/test/tool-shell.test.ts
 +++ b/packages/core/test/tool-shell.test.ts
-@@ -3,7 +3,7 @@ import { realpathSync, watch } from "node:fs"
- import os from "os"
- import path from "path"
- import { describe, expect } from "bun:test"
--import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Queue, Scope, Stream } from "effect"
-+import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Queue, Schedule, Scope, Stream } from "effect"
- import { Money } from "@opencode/schema/money"
- import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
- import { LayerNode } from "@opencode/util/effect/layer-node"
-@@ -49,6 +49,10 @@ import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "
+@@ -82,6 +82,10 @@ import { toolIdentity, executeTool, noToolCalls, registerToolPlugin, toolDefinit
  const sessionID = Session.ID.make("ses_shell_tool_test")
  const sessionModel = Model.Ref.make({ id: Model.ID.make("test"), providerID: Provider.ID.make("test") })
  const assertions: Permission.AssertInput[] = []
-+// Owners a synthetic admission resumed, recorded by the harness execution layer below.
++// Owners a synthetic admission woke, recorded by the harness execution layer below.
 +const wakes: Session.ID[] = []
 +// Owners a non-resuming notice asked to settle, recorded by the harness execution layer below.
 +const settles: Session.ID[] = []
  let denyAction: string | undefined
  let afterPermission = (_input: Permission.AssertInput): Effect.Effect<void> => Effect.void
  
-@@ -72,6 +76,8 @@ const permission = permissionLayer({
+@@ -105,6 +109,8 @@ const permission = permissionLayer({
  
  const reset = () => {
    assertions.length = 0
@@ -640,13 +652,16 @@ index f0fbf57..3cb6762 100644
    denyAction = undefined
    afterPermission = () => Effect.void
  }
-@@ -117,8 +123,13 @@ const executionNode = makeGlobalNode({
+@@ -150,10 +156,14 @@ const executionNode = makeGlobalNode({
          active: Effect.succeed(new Set()),
          isActive: () => Effect.succeed(false),
          resume: complete,
 -        wake: () => Effect.void,
+-        poke: () => Effect.void,
 +        wake: (id) => Effect.sync(() => void wakes.push(id)),
++        poke: (id) => Effect.sync(() => void wakes.push(id)),
          interrupt: () => Effect.succeed(false),
+-        settleWaitingIfIdle: () => Effect.succeed(false),
 +        settleWaitingIfIdle: (id) =>
 +          Effect.sync(() => {
 +            settles.push(id)
@@ -655,121 +670,111 @@ index f0fbf57..3cb6762 100644
          awaitIdle: (id) => complete(id).pipe(Effect.exit, Effect.asVoid),
        })
      }),
-@@ -1861,4 +1872,80 @@ describe("ShellTool", () => {
-       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
-     ),
+@@ -2639,6 +2649,72 @@ describe("ShellTool", () => {
+     }),
    )
-+
+ 
 +  it.live("does not wake the owner when a background shell is cancelled", () =>
-+    Effect.acquireUseRelease(
-+      Effect.promise(() => tmpdir()),
-+      (tmp) => {
-+        reset()
-+        return withSession(tmp.path, (registry) =>
-+          Effect.gen(function* () {
-+            const bus = yield* Bus.Service
-+            const jobs = yield* Job.Service
-+            const admitted = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
-+              Stream.filter((event) => event.data.sessionID === sessionID && event.data.item.type === "synthetic"),
-+              Stream.runHead,
-+              Effect.forkScoped({ startImmediately: true }),
-+            )
-+            const settled = yield* executeTool(
-+              registry,
-+              call({ command: idleCommand, background: true }, "call-background-cancelled"),
-+            )
-+            const shellID = settled.metadata?.shellID
-+            expect(typeof shellID).toBe("string")
-+            if (typeof shellID !== "string") return
-+            yield* jobs.cancel(shellID)
++    withTempDir((tmp) => {
++      reset()
++      return withSession(tmp.path, (registry) =>
++        Effect.gen(function* () {
++          const bus = yield* Bus.Service
++          const jobs = yield* Job.Service
++          const admitted = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
++            Stream.filter((event) => event.data.sessionID === sessionID && event.data.item.type === "synthetic"),
++            Stream.runHead,
++            Effect.forkScoped({ startImmediately: true }),
++          )
++          const settled = yield* executeTool(
++            registry,
++            call({ command: idleCommand, background: true }, "call-background-cancelled"),
++          )
++          const shellID = settled.metadata?.shellID
++          expect(typeof shellID).toBe("string")
++          if (typeof shellID !== "string") return
++          yield* jobs.cancel(shellID)
 +
-+            // The cancellation notice is still admitted, but it must not revive the owner.
-+            const item = (yield* Fiber.join(admitted)).valueOrUndefined?.data.item
-+            expect(item?.payload).toMatchObject({
-+              text: expect.stringContaining("Cancelled"),
-+              metadata: { source: "shell", shellID, state: "cancelled" },
-+            })
-+            // Give any (incorrect) wake admitted just after the inbox event time to surface.
-+            yield* Effect.sleep("100 millis")
-+            expect(wakes).toEqual([])
-+            // The cancelled notice clears the owner's last marker, so the shell must ask the
-+            // execution layer to settle a parked owner (which separately terminals it).
-+            expect(settles).toEqual([sessionID])
-+          }),
-+        )
-+      },
-+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
-+    ),
++          // The cancellation notice is still admitted, but it must not revive the owner.
++          const item = (yield* Fiber.join(admitted)).valueOrUndefined?.data.item
++          expect(item?.payload).toMatchObject({
++            text: expect.stringContaining("Cancelled"),
++            metadata: { source: "shell", shellID, state: "cancelled" },
++          })
++          yield* Effect.sleep("100 millis")
++          expect(wakes).toEqual([])
++          // The cancelled notice clears the owner's last marker, so the shell must ask the
++          // execution layer to settle a parked owner (which separately terminals it).
++          expect(settles).toEqual([sessionID])
++        }),
++      )
++    }),
 +  )
 +
 +  it.live("still wakes the owner when a background shell completes", () =>
-+    Effect.acquireUseRelease(
-+      Effect.promise(() => tmpdir()),
-+      (tmp) => {
-+        reset()
-+        return withSession(tmp.path, (registry) =>
-+          Effect.gen(function* () {
-+            const bus = yield* Bus.Service
-+            const admitted = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
-+              Stream.filter((event) => event.data.sessionID === sessionID && event.data.item.type === "synthetic"),
-+              Stream.runHead,
-+              Effect.forkScoped({ startImmediately: true }),
-+            )
-+            const settled = yield* executeTool(
-+              registry,
-+              call({ command: helloCommand, background: true }, "call-background-completed"),
-+            )
-+            const shellID = settled.metadata?.shellID
-+            expect(typeof shellID).toBe("string")
-+            const item = (yield* Fiber.join(admitted)).valueOrUndefined?.data.item
-+            expect(item?.payload).toMatchObject({ metadata: { source: "shell", shellID, state: "completed" } })
-+            // The wake is admitted immediately after the inbox event; wait for it deterministically.
-+            yield* Effect.repeat(
-+              Effect.sync(() => wakes.includes(sessionID)),
-+              { until: (found) => found, schedule: Schedule.spaced("10 millis") },
-+            ).pipe(Effect.timeout("2 seconds"))
-+            expect(wakes).toContain(sessionID)
-+          }),
-+        )
-+      },
-+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
-+    ),
++    withTempDir((tmp) => {
++      reset()
++      return withSession(tmp.path, (registry) =>
++        Effect.gen(function* () {
++          const bus = yield* Bus.Service
++          const admitted = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
++            Stream.filter((event) => event.data.sessionID === sessionID && event.data.item.type === "synthetic"),
++            Stream.runHead,
++            Effect.forkScoped({ startImmediately: true }),
++          )
++          const settled = yield* executeTool(
++            registry,
++            call({ command: helloCommand, background: true }, "call-background-completed"),
++          )
++          const shellID = settled.metadata?.shellID
++          expect(typeof shellID).toBe("string")
++          const item = (yield* Fiber.join(admitted)).valueOrUndefined?.data.item
++          expect(item?.payload).toMatchObject({ metadata: { source: "shell", shellID, state: "completed" } })
++          yield* Effect.repeat(
++            Effect.sync(() => wakes.includes(sessionID)),
++            { until: (found) => found, schedule: Schedule.spaced("10 millis") },
++          ).pipe(Effect.timeout("2 seconds"))
++          expect(wakes).toContain(sessionID)
++        }),
++      )
++    }),
 +  )
- })
-diff --git a/packages/core/test/tool-subagent.test.ts b/packages/core/test/tool-subagent.test.ts
-index 46f7df1..e1e635c 100644
---- a/packages/core/test/tool-subagent.test.ts
-+++ b/packages/core/test/tool-subagent.test.ts
-@@ -105,6 +105,7 @@ const executionNode = makeGlobalNode({
-         resume: complete,
-         wake: () => Effect.void,
-         interrupt: () => Effect.succeed(false),
++
+   // Runs a program the way an automation does: no model, and the automation named on each tool call.
+   const runAutomationCode = (registry: Interface, code: string) =>
+     Effect.gen(function* () {
+@@ -4444,6 +4520,7 @@ describe("ShellTool.notify persistent shells", () => {
+           Effect.sync(() => void recorded.push(input)).pipe(
+             Effect.andThen(real.synthetic({ ...input, resume: false })),
+           ),
 +        settleWaitingIfIdle: () => Effect.succeed(false),
-         awaitIdle: (sessionID) => complete(sessionID).pipe(Effect.exit, Effect.asVoid),
-       })
-     }),
-diff --git a/packages/server/test/session-diff.test.ts b/packages/server/test/session-diff.test.ts
-index bafcfa0..3954766 100644
---- a/packages/server/test/session-diff.test.ts
-+++ b/packages/server/test/session-diff.test.ts
-@@ -48,6 +48,7 @@ it.live("serves turn diffs by user message with range validation", () =>
-               })
-             }),
-           interrupt: () => Effect.succeed(false),
-+          settleWaitingIfIdle: () => Effect.succeed(false),
-           awaitIdle: () => Effect.void,
-         })
-       }),
+       }
+       const info = {
+         id: ID.create(),
+diff --git a/packages/tui/src/component/prompt/index.tsx b/packages/tui/src/component/prompt/index.tsx
+index dc1f44cd..0d494939 100644
+--- a/packages/tui/src/component/prompt/index.tsx
++++ b/packages/tui/src/component/prompt/index.tsx
+@@ -446,7 +446,8 @@ export function Prompt(props: PromptProps) {
+   // has moved on to something else, so those keep the plain interrupt.
+   async function interrupt(sessionID: string) {
+     const takeBack = !store.prompt.text.trim() && data.session.pending.list(sessionID).length === 0
+-    const result = await client.api.session.interrupt({ sessionID, resume: true })
++    // Taking the prompt back reverts the session, so settle any parked background work too.
++    const result = await client.api.session.interrupt({ sessionID, resume: true, cancelBackground: takeBack })
+     // A repeated press finds the execution already stopping and reports nothing interrupted.
+     if (!takeBack || !result.interrupted) return
+     await client.api.experimental.session.wait({ sessionID })
 diff --git a/packages/tui/src/routes/session/index.tsx b/packages/tui/src/routes/session/index.tsx
-index 5941780..f82e6ca 100644
+index becd91f3..decf74f7 100644
 --- a/packages/tui/src/routes/session/index.tsx
 +++ b/packages/tui/src/routes/session/index.tsx
-@@ -1120,7 +1120,7 @@ export function Session(props: {
-           if (pendingDeliveries().has(message.id)) {
-             if (!(await mutatePending("cancel", message.id))) return
-           } else {
--            await client.api.session.interrupt({ sessionID })
-+            await client.api.session.interrupt({ sessionID, cancelBackground: true })
-             await client.api.session.wait({ sessionID })
-             await client.api.session.revert.stage({ sessionID, messageID: message.id })
-           }
+@@ -1431,7 +1431,7 @@ export function Session(props: {
+           ? undoPending(message.id, message)
+           : (async () => {
+               const restored = await restorePrompt(message)
+-              await client.api.session.interrupt({ sessionID })
++              await client.api.session.interrupt({ sessionID, cancelBackground: true })
+               await client.api.experimental.session.wait({ sessionID })
+               await client.api.session.revert.stage({ sessionID, messageID: message.id })
+               appendToSessionPrompt(sessionID, restored, renderer.widthMethod)

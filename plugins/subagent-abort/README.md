@@ -12,6 +12,16 @@ calling session spawned.
 > (MIT). The upstream copyright notice is preserved in [`LICENSE`](./LICENSE)
 > (Copyright (c) 2026 MadSoftwareDev). This is not the original work.
 
+## OpenCode v2.6.7 status
+
+On the **patched** v2.6.7 build, `cancelBackground` is restored, so
+`abort_subagent` also cancels a waiting session's outstanding durable background
+work. On **stock** v2.6.7, `session.interrupt` drops `cancelBackground`; use the
+native `opencode_session_interrupt` tool for interruption there, and
+`opencode_session_prompt` plus a `subagent` follow-up to continue a session.
+This plugin still provides descendant-scoped single/bulk abort with
+lineage/root guards.
+
 ## Features
 
 - Aborts ONE named descendant: `abort_subagent({ sessionID })`.
@@ -53,9 +63,9 @@ the folder — no `@opentui/*`, no `solid-js`, no `@opencode/plugin`.
    a permission gate if a future runtime exposes one, then calls
    `ctx.session.interrupt({ sessionID, resume: false, cancelBackground: true })`
    (with defensive fallbacks). `cancelBackground` is required by the patched
-   v2.1.4 runtime: a default interrupt is foreground-only and is a no-op for a
-   waiting session. Per-target failures are reported in the result rather than
-   thrown.
+   runtime (including the v2.6.7 patched build): a default interrupt is
+   foreground-only and is a no-op for a waiting session. Per-target failures
+   are reported in the result rather than thrown.
 
 ## Usage
 

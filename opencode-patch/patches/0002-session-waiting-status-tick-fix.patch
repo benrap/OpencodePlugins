@@ -1,102 +1,91 @@
-# 0002: keep a Session rendered busy while it settles with outstanding background work
-# (the waiting-status tick fix). Adds the "waiting" SessionStatus projection to the
-# app/client/schema layers, publishes it instead of a terminal while durable background
-# work is pending, and makes subagent final text wait for background acknowledgment.
-# Regenerated against opencode v2.1.4 (68bc26b7da1990ce10ffecfbc1e09eb13aa5d824).
-diff --git a/packages/app/src/composer/submit.test.ts b/packages/app/src/composer/submit.test.ts
-index 85bb7ca..d0bdb6d 100644
---- a/packages/app/src/composer/submit.test.ts
-+++ b/packages/app/src/composer/submit.test.ts
-@@ -107,7 +107,7 @@ function session(input: {
-   calls: string[]
-   prompt?: (value: Parameters<ComposerSession["data"]["session"]["prompt"]>[0]) => Promise<void>
-   handoff?: ComposerSession["handoff"]
--  statuses?: ("idle" | "running")[]
-+  statuses?: ("idle" | "running" | "waiting")[]
-   current?: ComposerSession["current"]
-   admitted?: (messageID: string) => boolean
-   shell?: ComposerSession["api"]["shell"]
-@@ -251,7 +251,7 @@ describe("Composer submission", () => {
-       const state = createMemoryComposerState({ prompt: "ship it" }).capture()
-       const committed = Promise.withResolvers<void>()
-       const handoffs: SessionMessageHandoff[] = []
--      const statuses: ("idle" | "running")[] = []
-+      const statuses: ("idle" | "running" | "waiting")[] = []
+# 0002: waiting Session status and completion-tick fix (the waiting-status tick fix).
+# Adds the "waiting" SessionStatus projection to schema/client/plugin/TUI status types,
+# publishes it instead of a terminal while durable background work is outstanding, keeps the
+# execution claim held, and parks child subagent reports until their background work settles.
+# Includes the waiting-specific schema/client/core/TUI tests. Generated client status unions
+# (cli-rs/plugin d.ts) and the protocol SessionStatus schema hunk are grouped here because they
+# are part of the same waiting status type. Regenerated against opencode v2.6.7
+# (e78283a2217c8c7501c5b45a4687ab1781f8e8c2).
+diff --git a/packages/cli-rs/crates/api-types/src/types.rs b/packages/cli-rs/crates/api-types/src/types.rs
+index 165bb812..bcb436e6 100644
+--- a/packages/cli-rs/crates/api-types/src/types.rs
++++ b/packages/cli-rs/crates/api-types/src/types.rs
+@@ -9882,6 +9882,11 @@ pub struct SessionStatusBusy {
+     pub r#type: tag::Busy,
+ }
  
-       const target = session({
-         calls: [],
-@@ -398,7 +398,7 @@ describe("Composer submission", () => {
-     state.context.add({ type: "file", path: "notes.md", description: "the failing version" })
-     const attempts: string[] = []
-     const calls: string[] = []
--    const statuses: ("idle" | "running")[] = []
-+    const statuses: ("idle" | "running" | "waiting")[] = []
-     const first = Promise.withResolvers<void>()
-     const second = Promise.withResolvers<void>()
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
++pub struct SessionStatusWaiting {
++    pub r#type: tag::Waiting,
++}
++
+ /// `SessionStatus`, tagged by `type`.
+ #[derive(Debug, Clone, PartialEq, Serialize)]
+ #[serde(untagged)]
+@@ -9889,6 +9894,7 @@ pub enum SessionStatus {
+     Idle(SessionStatusIdle),
+     Retry(SessionStatusRetry),
+     Busy(SessionStatusBusy),
++    Waiting(SessionStatusWaiting),
+     /// A member this client does not know, kept as it arrived.
+     Unknown(serde_json::Value),
+ }
+@@ -9905,6 +9911,7 @@ impl SessionStatus {
+             Some("idle") => raw.variant().map(Self::Idle),
+             Some("retry") => raw.variant().map(Self::Retry),
+             Some("busy") => raw.variant().map(Self::Busy),
++            Some("waiting") => raw.variant().map(Self::Waiting),
+             _ => raw.unknown().map(Self::Unknown),
+         }
+     }
+@@ -9917,6 +9924,7 @@ impl SessionStatus {
+             Self::Idle(value) => value.r#type.as_str(),
+             Self::Retry(value) => value.r#type.as_str(),
+             Self::Busy(value) => value.r#type.as_str(),
++            Self::Waiting(value) => value.r#type.as_str(),
+             Self::Unknown(value) => value.get("type").and_then(serde_json::Value::as_str).unwrap_or_default(),
+         }
+     }
+@@ -15953,7 +15961,8 @@ pub mod tag {
+         Synthetic = "synthetic", System = "system", Text = "text", Through = "through", Tool = "tool",
+         TuiCommandExecute = "tui.command.execute", TuiPromptAppend = "tui.prompt.append",
+         TuiSessionSelect = "tui.session.select", TuiToastShow = "tui.toast.show", Unpaired = "unpaired", Uri = "uri",
+-        Url = "url", User = "user", VcsBranchUpdated = "vcs.branch.updated", Video = "video", Webrtc = "webrtc",
++        Url = "url", User = "user", VcsBranchUpdated = "vcs.branch.updated", Video = "video", Waiting = "waiting",
++        Webrtc = "webrtc",
+         WebsearchUpdated = "websearch.updated", Websocket = "websocket", WorktreeResolved = "worktree.resolved",
+         WorktreeUpdated = "worktree.updated",
+     }
+diff --git a/packages/cli-rs/crates/plugin/src/script/opencode-plugin.d.ts b/packages/cli-rs/crates/plugin/src/script/opencode-plugin.d.ts
+index 4a05ab59..a7894a44 100644
+--- a/packages/cli-rs/crates/plugin/src/script/opencode-plugin.d.ts
++++ b/packages/cli-rs/crates/plugin/src/script/opencode-plugin.d.ts
+@@ -1077,6 +1077,8 @@ declare module "opencode:plugin" {
+     next: number
+   } | {
+     type: "busy"
++  } | {
++    type: "waiting"
+   }
  
-diff --git a/packages/app/src/session/model.ts b/packages/app/src/session/model.ts
-index ec000da..47cfb04 100644
---- a/packages/app/src/session/model.ts
-+++ b/packages/app/src/session/model.ts
-@@ -58,8 +58,10 @@ export function useSessionModel() {
- 
-   const status = createMemo(() => {
-     const id = sessionID()
-+    const current = id ? data.session.status(id) : undefined
- 
--    return id && data.session.status(id) === "running" ? { type: "busy" as const } : idle
-+    if (current === "waiting") return { type: "waiting" as const }
-+    return current === "running" ? { type: "busy" as const } : idle
-   })
- 
-   const messages = createMemo(() => {
-diff --git a/packages/app/src/session/requests/background.ts b/packages/app/src/session/requests/background.ts
-index 6dfafda..4312203 100644
---- a/packages/app/src/session/requests/background.ts
-+++ b/packages/app/src/session/requests/background.ts
-@@ -9,7 +9,7 @@ export function createSessionBackground(input: {
-   sessionID: () => string | undefined
-   messages: (id: string) => SessionMessageInfo[]
-   sessions: () => SessionInfo[]
--  status: (id: string) => "idle" | "running"
-+  status: (id: string) => "idle" | "running" | "waiting"
-   shells: () => ShellInfo[]
- }) {
-   const history = createMemo(() => {
-diff --git a/packages/app/src/shell/routes/session-ui-provider.tsx b/packages/app/src/shell/routes/session-ui-provider.tsx
-index e17c307..6458b56 100644
---- a/packages/app/src/shell/routes/session-ui-provider.tsx
-+++ b/packages/app/src/shell/routes/session-ui-provider.tsx
-@@ -93,7 +93,11 @@ export function SessionUIProvider(
-         .list()
-         .map((session) => [
-           session.id,
--          data.session.status(session.id) === "running" ? ({ type: "busy" } as const) : ({ type: "idle" } as const),
-+          data.session.status(session.id) === "waiting"
-+            ? ({ type: "waiting" } as const)
-+            : data.session.status(session.id) === "running"
-+              ? ({ type: "busy" } as const)
-+              : ({ type: "idle" } as const),
-         ]),
-     ),
-     session_diff: {},
+   export type ArtifactCapability = "static" | "spa" | "server-code" | "sqlite" | "kv" | "blob" | "cron" | "durable-objects"
 diff --git a/packages/client/src/promise/generated/types.ts b/packages/client/src/promise/generated/types.ts
-index a0fa192..630daff 100644
+index 0b32b34a..c0bdb327 100644
 --- a/packages/client/src/promise/generated/types.ts
 +++ b/packages/client/src/promise/generated/types.ts
-@@ -286,6 +286,7 @@ export type SessionStatus =
+@@ -418,6 +418,7 @@ export type SessionStatus =
        next: number
      }
    | { type: "busy" }
 +  | { type: "waiting" }
  
- export type PersistentPtyHandoff = { directory: string; instanceID: string; ticket: string; expiresAt: number }
+ export type SpaceName = string
  
 diff --git a/packages/client/src/solid/data.ts b/packages/client/src/solid/data.ts
-index f96be5d..06bd758 100644
+index d6dac8af..e28e6247 100644
 --- a/packages/client/src/solid/data.ts
 +++ b/packages/client/src/solid/data.ts
-@@ -52,7 +52,7 @@ import { createStore, produce, reconcile } from "solid-js/store"
+@@ -56,7 +56,7 @@ import { createStore, produce, reconcile } from "solid-js/store"
  import type { SessionInbox } from "@opencode/schema/session-inbox"
  import { batch, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
  
@@ -105,7 +94,7 @@ index f96be5d..06bd758 100644
  /**
   * Where a pending user prompt stands relative to the runner: `starting` is promoted at the next idle boundary,
   * `steering` waits for the next step boundary of an execution that already delivered input, `stranded` outlived an
-@@ -1056,6 +1056,9 @@ export function createData(config: CreateDataInput) {
+@@ -1502,6 +1502,9 @@ export function createData(config: CreateDataInput) {
            assistant.retry = { attempt: event.data.attempt, at: event.data.at, error: event.data.error }
          })
          return
@@ -114,12 +103,12 @@ index f96be5d..06bd758 100644
 +        return
        case "session.execution.started":
          setSessionActive(event.data.sessionID, "running")
-         return
+         // Revalidate so `time.busy` follows the projected execution start.
 diff --git a/packages/client/test/solid-data.test.ts b/packages/client/test/solid-data.test.ts
-index d2483e5..2aa9ad6 100644
+index c38db4d6..2287fee3 100644
 --- a/packages/client/test/solid-data.test.ts
 +++ b/packages/client/test/solid-data.test.ts
-@@ -1137,6 +1137,31 @@ test.each([
+@@ -2133,6 +2133,31 @@ test("adds running sessions created while disconnected to their family", async (
    }
  })
  
@@ -151,328 +140,243 @@ index d2483e5..2aa9ad6 100644
  test("ignores activity snapshots from an older connection", async () => {
    const reads: ReturnType<typeof Promise.withResolvers<Response>>[] = []
    const setup = activityFixture(() => {
-diff --git a/packages/core/src/job.ts b/packages/core/src/job.ts
-index 7afc0f1..facf805 100644
---- a/packages/core/src/job.ts
-+++ b/packages/core/src/job.ts
-@@ -63,6 +63,7 @@ type Active = {
- 
- type State = {
-   jobs: SynchronizedRef.SynchronizedRef<Map<string, Active>>
-+  deliveries: SynchronizedRef.SynchronizedRef<Map<SessionMessage.ID, Deferred.Deferred<void>>>
-   scope: Scope.Scope
- }
- 
-@@ -135,6 +136,9 @@ export interface Interface {
-   readonly pendingBackground: Effect.Effect<readonly Background[]>
-   readonly runningBackground: Effect.Effect<readonly Recovery[]>
-   readonly completeBackground: (notificationID: SessionMessage.ID) => Effect.Effect<void>
-+  readonly awaitBackground: (notificationID: SessionMessage.ID) => Effect.Effect<void>
-+  readonly pendingFor: (sessionID: SessionSchema.ID) => Effect.Effect<readonly Background[]>
-+  readonly awaiting: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
- }
- 
- export class Service extends Context.Service<Service, Interface>()("@opencode/Job") {}
-@@ -180,6 +184,7 @@ export const make = Effect.gen(function* () {
-   const kv = yield* KV.Service
-   const state: State = {
-     jobs: yield* SynchronizedRef.make(new Map()),
-+    deliveries: yield* SynchronizedRef.make(new Map()),
-     scope: yield* Scope.Scope,
-   }
- 
-@@ -463,6 +468,14 @@ export const make = Effect.gen(function* () {
-     SynchronizedRef.updateEffect(state.jobs, (jobs) =>
-       Effect.gen(function* () {
-         yield* kv.remove(`${backgroundPrefix}${notificationID}`)
-+        const waiter = yield* SynchronizedRef.modify(state.deliveries, (waiters) => {
-+          const deferred = waiters.get(notificationID)
-+          if (!deferred) return [undefined, waiters] as const
-+          const next = new Map(waiters)
-+          next.delete(notificationID)
-+          return [deferred, next] as const
-+        })
-+        if (waiter) yield* Deferred.succeed(waiter, undefined)
-         const entry = [...jobs].find(([, job]) => job.info.notificationID === notificationID)
-         if (!entry || entry[1].info.status === "running") return jobs
-         const next = new Map(jobs)
-@@ -472,6 +485,44 @@ export const make = Effect.gen(function* () {
-     ),
-   )
- 
-+  /**
-+   * Outstanding durable background work owned by a Session: shell work belongs to the
-+   * Session that started it, subagent work belongs to the parent awaiting its child.
-+   */
-+  const pendingFor: Interface["pendingFor"] = Effect.fn("Job.pendingFor")(function* (sessionID) {
-+    return (yield* pendingBackground).filter((background) =>
-+      background.recovery.kind === "shell"
-+        ? background.recovery.sessionID === sessionID
-+        : background.recovery.parentSessionID === sessionID,
-+    )
-+  })
-+
-+  const awaiting: Interface["awaiting"] = Effect.fn("Job.awaiting")(function* (sessionID) {
-+    return (yield* pendingFor(sessionID)).length > 0
-+  })
-+
-+  /**
-+   * Resolves once a durable background notification has been admitted, which is when its
-+   * marker clears. Waiting on the job itself only observes settlement; the wake-up
-+   * notification is admitted asynchronously after that.
-+   */
-+  const awaitBackground: Interface["awaitBackground"] = Effect.fn("Job.awaitBackground")(function* (notificationID) {
-+    if (!(yield* kv.get(`${backgroundPrefix}${notificationID}`))) return
-+    const waiter = yield* SynchronizedRef.modifyEffect(
-+      state.deliveries,
-+      Effect.fnUntraced(function* (waiters) {
-+        // Re-check the marker while waiter registration is serialized: completeBackground
-+        // clears it under the same lock, so no wake-up can be lost between check and await.
-+        if (!(yield* kv.get(`${backgroundPrefix}${notificationID}`))) return [undefined, waiters] as const
-+        const existing = waiters.get(notificationID)
-+        if (existing) return [existing, waiters] as const
-+        const deferred = Deferred.makeUnsafe<void>()
-+        return [deferred, new Map(waiters).set(notificationID, deferred)] as const
-+      }),
-+    )
-+    if (waiter) yield* Deferred.await(waiter)
-+  })
-+
-   return Service.of({
-     get,
-     start,
-@@ -483,6 +534,9 @@ export const make = Effect.gen(function* () {
-     pendingBackground,
-     runningBackground,
-     completeBackground,
-+    awaitBackground,
-+    pendingFor,
-+    awaiting,
-   })
- })
- 
 diff --git a/packages/core/src/session/execution.ts b/packages/core/src/session/execution.ts
-index fb7a9d3..fdf9118 100644
+index c01fcfb2..9889534f 100644
 --- a/packages/core/src/session/execution.ts
 +++ b/packages/core/src/session/execution.ts
-@@ -5,6 +5,7 @@ import { Bus } from "../bus.js"
- import { Database } from "../database/database.js"
+@@ -8,6 +8,7 @@ import { Flag } from "../flag.js"
  import { Job } from "../job.js"
  import { Instance } from "../instance/service.js"
+ import { SessionBackground } from "./background.js"
 +import { SessionStatusEvent } from "@opencode/schema/session-status-event"
  import { makeGlobalNode } from "@opencode/util/effect/app-node"
+ import { SessionDoorbell } from "./doorbell.js"
  import { SessionEvent } from "./event.js"
- import { SessionRunCoordinator } from "./run-coordinator.js"
-@@ -119,6 +120,15 @@ export const layer = Layer.effect(
+@@ -114,6 +115,10 @@ export const layer = Layer.effect(
+       )
+     const reportLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
+       logLifecycle(sessionID, effect).pipe(Effect.asVoid)
++    // Sessions parked in `waiting`: their turn settled with durable background work still
++    // outstanding, so the claim is held without an execution. A later background notice wakes
++    // them.
++    const waiting = new Set<SessionSchema.ID>()
+     // Write-ahead claim: starting records the durable intent that a turn is in flight, in the same
+     // transaction as the started event, and moves the doorbell into it. Terminals release it —
+     // except shutdown interruption, which preserves the claim so the next server start resumes the
+@@ -161,6 +166,21 @@ export const layer = Layer.effect(
+     const holder: {
+       coordinator?: SessionRunCoordinator.Coordinator<SessionSchema.ID, SessionRunner.RunError, InterruptReason>
+     } = {}
++    /**
++     * Whether a Session still has unfinished non-persistent background work: an unacknowledged
++     * background job owned by it or a descendant, or a runnable active descendant. Persistent
++     * shell jobs are skipped, and inbox prompts are left to execution rather than holding `waiting`.
++     */
++    const hasOutstandingBackground = (sessionID: SessionSchema.ID) =>
++      SessionBackground.blocking(sessionID, {
++        jobs,
++        store,
++        // Only genuinely draining descendants hold `waiting`; a settlement window has already
++        // stopped draining and must not keep a parked ancestor alive.
++        active: Effect.suspend<ReadonlySet<SessionSchema.ID>, never, never>(() =>
++          holder.coordinator ? holder.coordinator.draining : Effect.succeed(new Set()),
++        ),
++      }).pipe(Effect.map((items) => items.length > 0))
+     const poke = (sessionID: SessionSchema.ID) =>
+       Effect.suspend(() => (holder.coordinator ? holder.coordinator.poke(sessionID) : Effect.void))
+     const background = CodeModeJob.make(jobs, SessionSynthetic.make(store, inbox, poke), scope)
+@@ -256,6 +276,8 @@ export const layer = Layer.effect(
+       },
+       started: (sessionID, force, live, continued) =>
+         Effect.gen(function* () {
++          // A fresh execution is no longer parked: its terminal will settle it.
++          waiting.delete(sessionID)
+           // Bind before the started publication yields to SQLite so a cancel arriving during
+           // that window still matches this generation.
+           const before = yield* jobs.currentGeneration(sessionID)
+@@ -304,11 +326,23 @@ export const layer = Layer.effect(
            Effect.gen(function* () {
              const outcome = terminal(exit, reason)
-             if (outcome.type === "succeeded") {
-+              if (yield* jobs.awaiting(sessionID)) {
-+                // The turn is not complete: outstanding background work will resume it.
-+                // Publish `waiting` instead of a terminal so clients keep the Session active,
-+                // and keep the execution claim on purpose — the turn is still in flight. The
-+                // preserved claim is what the boot sweep resumes after recovering durable
-+                // background markers (session/execution/restart.ts).
-+                yield* bus.publish(SessionStatusEvent.Status, { sessionID, status: { type: "waiting" } })
-+                return
-+              }
-               yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID }, releaseOnCommit(sessionID))
+             if (outcome.type === "interrupted" && outcome.reason === "shutdown") {
++              waiting.delete(sessionID)
+               subagentReport.clear(sessionID)
+               // Shutdown keeps the claim and the running Job row for restart continuity.
+               yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "shutdown" })
                return
              }
-diff --git a/packages/core/src/session/execution/restart.ts b/packages/core/src/session/execution/restart.ts
-index dde3393..c0c53f9 100644
---- a/packages/core/src/session/execution/restart.ts
-+++ b/packages/core/src/session/execution/restart.ts
-@@ -171,16 +171,17 @@ export const layer = (options?: Options) =>
-           title: recovery.description,
-           notificationID: background.notificationID,
-           recovery,
--          run: execution.resume(recovery.childSessionID).pipe(
--            Effect.andThen(store.context(recovery.childSessionID)),
--            Effect.map((messages) => {
--              const assistant = messages.findLast(
--                (message) =>
--                  message.type === "assistant" && message.time.completed !== undefined && message.error === undefined,
--              )
--              return SubagentCompletion.text(assistant)
--            }),
--          ),
-+          // Resume through the layer-provided execution, not the global Session
-+          // service, so recovery drains via the same execution instance that
-+          // owns this sweep.
-+          run: SubagentCompletion.finalText({
-+            sessions: {
-+              resume: (sessionID) => execution.resume(sessionID),
-+              messages: sessions.messages,
-+            },
-+            jobs,
-+            sessionID: recovery.childSessionID,
-+          }),
-         })
-         yield* jobs.background(background.id)
-         yield* jobs.wait({ id: background.id }).pipe(
-diff --git a/packages/core/src/session/subagent-completion.ts b/packages/core/src/session/subagent-completion.ts
-index 79a00e1..dbd690c 100644
---- a/packages/core/src/session/subagent-completion.ts
-+++ b/packages/core/src/session/subagent-completion.ts
-@@ -4,6 +4,7 @@ import { Effect } from "effect"
- import type { Job } from "../job.js"
- import type { Session } from "../session.js"
- import type { SessionMessage } from "./message.js"
-+import { SessionSchema } from "./schema.js"
++            if (outcome.type === "succeeded" && (yield* hasOutstandingBackground(sessionID))) {
++              // The turn is not complete: outstanding background work will resume it. Publish
++              // `waiting` instead of a terminal so clients stay busy, and keep the execution
++              // claim on purpose — the turn is still in flight. A child's subagent report stays
++              // held until the background work settles and a later turn reports its final reply.
++              yield* subagentReport.parkWaiting(sessionID)
++              waiting.add(sessionID)
++              yield* bus.publish(SessionStatusEvent.Status, { sessionID, status: { type: "waiting" } })
++              return
++            }
++            waiting.delete(sessionID)
+             // Claim the Job generation before cancelling it so the settlement commit owns its outbox row.
+             const settlement = yield* subagentReport.prepare(sessionID, outcome)
+             if (outcome.type === "interrupted") yield* jobs.cancel(sessionID)
+diff --git a/packages/core/src/session/execution/subagent-report.ts b/packages/core/src/session/execution/subagent-report.ts
+index dc77265e..0ad6c378 100644
+--- a/packages/core/src/session/execution/subagent-report.ts
++++ b/packages/core/src/session/execution/subagent-report.ts
+@@ -105,6 +105,7 @@ type PostCommit =
+ export const make = (deps: Deps) => {
+   const periods = new Map<SessionSchema.ID, Period>()
+   const held = new Map<SessionSchema.ID, Held>()
++  const parked = new Set<SessionSchema.ID>()
+   const finishing = new Set<SessionSchema.ID>()
+   const pendingRechecks = new Set<SessionSchema.ID>()
+   let settledVersion = 0
+@@ -132,8 +133,52 @@ export const make = (deps: Deps) => {
+   const clear = (sessionID: SessionSchema.ID) => {
+     periods.delete(sessionID)
+     held.delete(sessionID)
++    parked.delete(sessionID)
+   }
  
- export const NO_TEXT = "Subagent completed without a text response."
- 
-@@ -18,6 +19,33 @@ export function text(message: SessionMessage.Info | undefined) {
-   )
- }
- 
-+/**
-+ * Runs the child session to quiescence and returns its final completed response.
-+ * A child can end a turn while its own shell or nested subagent is still running;
-+ * that work admits a wake-up notification and resumes the child, so the response
-+ * is only final once no pending notification will wake it again.
-+ */
-+export const finalText = Effect.fnUntraced(function* (input: {
-+  sessions: Pick<Session.Interface, "resume" | "messages">
-+  jobs: Pick<Job.Interface, "pendingFor" | "awaitBackground">
-+  sessionID: SessionSchema.ID
-+}) {
-+  while (true) {
-+    yield* input.sessions.resume(input.sessionID)
-+    const pending = yield* input.jobs.pendingFor(input.sessionID)
-+    if (pending.length === 0) break
-+    yield* Effect.forEach(pending, (job) => input.jobs.awaitBackground(job.notificationID), {
-+      concurrency: "unbounded",
-+      discard: true,
++  /**
++   * Parks a child whose turn settled with durable background work still outstanding. Keeps the
++   * report cursor and holds its running subagent Job so the parent still awaits the eventual
++   * report; the child's later turn (or interruption settlement) resolves the held record.
++   */
++  const parkWaiting = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
++    const initial = yield* deps.store.get(sessionID)
++    if (!initial?.parentID || Automation.isRunSession(sessionID)) return
++    const marker = CodeModeAgents.sessionMarker(sessionID, initial.metadata)
++    const liveJob = (yield* deps.jobs.get(sessionID))?.status === "running"
++    if (marker !== undefined && !liveJob) return
++    const prior = held.get(sessionID)
++    const period = periods.get(sessionID)
++    const savedAfterSeq = prior ? undefined : yield* deps.jobs.subagentAfterSeq(sessionID)
++    const startedSeq = prior ? prior.startedSeq : (savedAfterSeq ?? period?.startedSeq)
++    const boundGeneration = prior ? prior.boundGeneration : period?.boundGeneration
++    if (!prior) held.set(sessionID, { startedSeq, boundGeneration, outcome: { type: "succeeded" } })
++    parked.add(sessionID)
++    if (liveJob) {
++      yield* deps.jobs.hold(sessionID, startedSeq)
++      return
++    }
++    // A direct child without a Job row only needs one when subagent_join defers its report.
++    if (!(yield* joinEnabled(initial))) return
++    const recovery = {
++      kind: "subagent" as const,
++      parentSessionID: initial.parentID,
++      childSessionID: sessionID,
++      agent: initial.agent ?? "subagent",
++      description: initial.title ?? "Subagent",
++      ...(startedSeq === undefined ? {} : { afterSeq: startedSeq }),
++    }
++    yield* deps.jobs.start({
++      id: sessionID,
++      type: "subagent",
++      title: recovery.description,
++      recovery,
++      background: true,
++      held: true,
++      run: deps.jobs.awaitHeld(sessionID).pipe(Effect.as("")),
 +    })
-+  }
-+  const messages = yield* input.sessions.messages({ sessionID: input.sessionID, order: "desc", limit: 20 })
-+  const assistant = messages.find(
-+    (message) => message.type === "assistant" && message.time.completed !== undefined && message.error === undefined,
-+  )
-+  return text(assistant)
-+})
++  })
 +
- export const deliver = Effect.fnUntraced(function* (
-   sessions: Pick<Session.Interface, "synthetic">,
-   jobs: Pick<Job.Interface, "completeBackground">,
-diff --git a/packages/core/src/session/subagent-job.ts b/packages/core/src/session/subagent-job.ts
-index c64cb04..7088a09 100644
---- a/packages/core/src/session/subagent-job.ts
-+++ b/packages/core/src/session/subagent-job.ts
-@@ -50,15 +50,7 @@ const make: Effect.Effect<Interface, never, Session.Service | Job.Service | Scop
-           title: recovery.description,
-           metadata: {},
-           recovery,
--          run: Effect.gen(function* () {
--            yield* sessions.resume(recovery.childSessionID)
--            const messages = yield* sessions.messages({ sessionID: recovery.childSessionID, order: "desc", limit: 20 })
--            const assistant = messages.find(
--              (message) =>
--                message.type === "assistant" && message.time.completed !== undefined && message.error === undefined,
--            )
--            return SubagentCompletion.text(assistant)
--          }),
-+          run: SubagentCompletion.finalText({ sessions, jobs, sessionID: recovery.childSessionID }),
-         })
-         .pipe(Effect.setContext(context)),
-     background: Effect.fn("SubagentJob.background")(function* (recovery: Recovery) {
-diff --git a/packages/core/test/job.test.ts b/packages/core/test/job.test.ts
-index 400a2ad..f767f7f 100644
---- a/packages/core/test/job.test.ts
-+++ b/packages/core/test/job.test.ts
-@@ -290,6 +290,35 @@ describe("Job", () => {
-     }),
-   )
+   const resolveBody = Effect.fnUntraced(function* (
+     sessionID: SessionSchema.ID,
+     outcome: SettleOutcome,
+@@ -319,6 +364,7 @@ export const make = (deps: Deps) => {
+       }
+       yield* deps.jobs.recordSubagentReport(report)
+       held.delete(sessionID)
++      parked.delete(sessionID)
+       yield* deliverReport(report, true, options.poke === undefined ? undefined : { poke: options.poke })
+     }).pipe(Effect.ensuring(Effect.sync(() => void finishing.delete(sessionID))))
+   })
+@@ -341,6 +387,9 @@ export const make = (deps: Deps) => {
+     sessionID: SessionSchema.ID,
+     options?: { readonly restart?: boolean; readonly poke?: () => boolean },
+   ) {
++    // A waiting-parked report is finished by its session's own settlement or interruption, not
++    // by the held-report recheck.
++    if (parked.has(sessionID)) return
+     const record = held.get(sessionID)
+     if (!record || CodeModeAgents.isStopping(sessionID)) return
+     if (yield* deps.isActive(sessionID)) {
+@@ -406,6 +455,7 @@ export const make = (deps: Deps) => {
+     if (!record) return
+     // Remove held state before stopping the tree so settlement listeners cannot report success.
+     held.delete(sessionID)
++    parked.delete(sessionID)
+     const stopTree = stop.pipe(
+       Effect.catchCause((cause) =>
+         Cause.hasInterruptsOnly(cause)
+@@ -423,6 +473,7 @@ export const make = (deps: Deps) => {
+   const prepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID, outcome: SettleOutcome) {
+     const period = periods.get(sessionID)
+     periods.delete(sessionID)
++    parked.delete(sessionID)
+     const priorHeld = held.get(sessionID)
+     const observedJoin = priorHeld === undefined ? period?.subagentJoin : undefined
+     // With subagent_join observed off during the drain, mark the Job settling before reading the
+@@ -583,5 +634,5 @@ export const make = (deps: Deps) => {
+     return { mode: jobState.mode, commit, deliver }
+   })
  
-+  it.live("waits for background acknowledgment before releasing an observer", () =>
-+    Effect.gen(function* () {
-+      const jobs = yield* Job.Service
-+      const job = yield* jobs.start({
-+        id: "shell_background_await",
-+        type: "shell",
-+        recovery: {
-+          kind: "shell",
-+          sessionID: SessionSchema.ID.make("ses_background_await"),
-+          shellID: "shell_background_await",
-+          command: "echo done",
-+        },
-+        run: Effect.succeed("done"),
-+      })
-+      const background = yield* jobs.background(job.id)
-+      if (!background?.notificationID) return yield* Effect.die("background marker missing")
-+
-+      // Settlement alone must not release an observer; only acknowledgment does.
-+      const waiting = yield* jobs
-+        .awaitBackground(background.notificationID)
-+        .pipe(Effect.forkIn(yield* Scope.Scope, { startImmediately: true }))
-+      expect(yield* Fiber.await(waiting).pipe(Effect.timeoutOption("20 millis"))).toMatchObject({ _tag: "None" })
-+
-+      yield* jobs.completeBackground(background.notificationID)
-+      yield* Fiber.join(waiting)
-+      expect(yield* jobs.pendingBackground).toEqual([])
-+    }),
-+  )
-+
-   it.live("persists backgroundAll ownership before releasing a blocked subagent", () =>
-     Effect.gen(function* () {
-       const jobs = yield* Job.Service
+-  return { started, setJoin, clear, prepare, recheck, recheckAll, restoreHeld, cancelIdle }
++  return { started, setJoin, clear, prepare, recheck, recheckAll, restoreHeld, cancelIdle, parkWaiting }
+ }
 diff --git a/packages/core/test/session-execution.test.ts b/packages/core/test/session-execution.test.ts
-index d6cafcf..27b38e5 100644
+index 207bdac5..cec2834f 100644
 --- a/packages/core/test/session-execution.test.ts
 +++ b/packages/core/test/session-execution.test.ts
-@@ -17,6 +17,7 @@ import { Session } from "@opencode/core/session"
- import { SessionExecution } from "@opencode/core/session/execution"
+@@ -24,6 +24,7 @@ import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
+ import { CodeModeSnapshots } from "@opencode/core/codemode/snapshots"
  import { SessionRestart } from "@opencode/core/session/execution/restart"
  import { SessionEvent } from "@opencode/core/session/event"
 +import { SessionStatusEvent } from "@opencode/schema/session-status-event"
  import { SessionInbox } from "@opencode/core/session/inbox"
+ import { SessionDoorbell } from "@opencode/core/session/doorbell"
  import { SessionMessage } from "@opencode/core/session/message"
- import { SessionRunner } from "@opencode/core/session/runner/index"
-@@ -373,6 +374,75 @@ describe("SessionExecution lifecycle", () => {
-       expect((yield* claims(database))[sessionID]).toBe(true)
+@@ -296,6 +297,79 @@ describe("SessionExecution lifecycle", () => {
      }),
    )
-+
-+  it.effect("reports waiting without a terminal while a settled Session has outstanding background work", () =>
+ 
++  it.effect("reports waiting while a background job is outstanding, resumes on a notice, and terminates cleanly", () =>
 +    Effect.gen(function* () {
 +      const database = yield* Database.Service
 +      const bus = yield* Bus.Service
 +      const jobs = yield* Job.Service
-+      const sessionID = Session.ID.make("ses_waiting_background")
++      const sessionID = Session.ID.make("ses_waiting_background_notice")
 +      yield* seedSessions(database, [sessionID])
 +
 +      const gate = yield* Deferred.make<void>()
 +      const shell = yield* jobs.start({
-+        id: "sh_waiting",
++        id: "sh_waiting_notice",
 +        type: "shell",
 +        title: "sleep",
-+        recovery: { kind: "shell", sessionID, shellID: "sh_waiting", command: "sleep" },
-+        run: Deferred.await(gate).pipe(Effect.as("")),
++        recovery: { kind: "shell", sessionID, shellID: "sh_waiting_notice", command: "sleep" },
++        run: Deferred.await(gate).pipe(Effect.as("done")),
 +      })
 +      const marker = yield* jobs.background(shell.id)
 +      if (!marker?.notificationID) return yield* Effect.die("expected background marker")
 +
-+      // Collect every terminal/status event for this Session. While background work
-+      // is outstanding the Session must publish only `waiting`: clients reduce
-+      // `succeeded` to idle unconditionally, which renders the tick. The terminal is
-+      // withheld until the background work resumes and completes the turn.
-+      // Record terminal/status events through a listener, which the bus invokes
-+      // synchronously, so the assertion does not depend on PubSub delivery timing.
 +      const observed: string[] = []
 +      const waiting = yield* Deferred.make<void>()
-+      const succeeded = yield* Deferred.make<void>()
 +      yield* bus.listen((event) =>
 +        Effect.suspend(() => {
-+          const data = event.data as { sessionID?: string }
++          const data = event.data as { sessionID?: string; status?: { type?: string } }
 +          if (data.sessionID !== sessionID) return Effect.void
-+          if (event.type !== SessionEvent.Execution.Succeeded.type && event.type !== SessionStatusEvent.Status.type)
++          if (
++            event.type !== SessionEvent.Execution.Started.type &&
++            event.type !== SessionEvent.Execution.Succeeded.type &&
++            event.type !== SessionEvent.Execution.Interrupted.type &&
++            event.type !== SessionEvent.Execution.Failed.type &&
++            event.type !== SessionStatusEvent.Status.type
++          )
 +            return Effect.void
 +          observed.push(event.type)
-+          if (event.type === SessionStatusEvent.Status.type)
++          if (event.type === SessionStatusEvent.Status.type && data.status?.type === "waiting")
 +            return Deferred.succeed(waiting, undefined).pipe(Effect.asVoid)
-+          return Deferred.succeed(succeeded, undefined).pipe(Effect.asVoid)
++          return Effect.void
 +        }),
 +      )
 +
@@ -480,139 +384,364 @@ index d6cafcf..27b38e5 100644
 +      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
 +      const context = yield* buildExecution(scope, () => Effect.void)
 +      const execution = Context.get(context, SessionExecution.Service)
-+      yield* execution.resume(sessionID).pipe(Effect.forkScoped)
-+      // Wait for the waiting status, then for settlement: the terminal (if any)
-+      // is published before the execution settles, so this sees it.
++      const sessions = Context.get(context, Session.Service)
++      yield* execution.resume(sessionID).pipe(Effect.forkIn(scope))
 +      yield* Deferred.await(waiting)
 +      yield* execution.awaitIdle(sessionID)
 +
-+      expect(observed).toEqual([SessionStatusEvent.Status.type])
-+      // The claim is kept on purpose while waiting: the turn is still in flight and the
-+      // boot sweep resumes it after recovering the durable background markers.
++      // Waiting holds the claim without an active execution or a terminal.
++      expect(observed).toEqual([SessionEvent.Execution.Started.type, SessionStatusEvent.Status.type])
 +      expect((yield* claims(database))[sessionID]).toBe(true)
++      expect(yield* execution.isActive(sessionID)).toBe(false)
++      expect((yield* jobs.unacknowledgedBackground).some((entry) => entry.id === shell.id)).toBe(true)
 +
-+      // Once the background notification is acknowledged, the Session is no longer waiting.
++      // The completion notice acknowledges the marker and resumes the parked session.
++      yield* Deferred.succeed(gate, undefined)
++      yield* jobs.wait({ id: shell.id })
 +      yield* jobs.completeBackground(marker.notificationID)
-+      expect(yield* jobs.awaiting(sessionID)).toBe(false)
-+
-+      // Resuming with no outstanding work publishes the terminal, so the tick appears.
-+      yield* execution.resume(sessionID).pipe(Effect.forkScoped)
-+      yield* Deferred.await(succeeded)
++      yield* sessions.synthetic({ sessionID, text: "background finished", resume: true })
 +      yield* execution.awaitIdle(sessionID)
-+      expect(observed).toEqual([SessionStatusEvent.Status.type, SessionEvent.Execution.Succeeded.type])
++
++      expect(observed).toEqual([
++        SessionEvent.Execution.Started.type,
++        SessionStatusEvent.Status.type,
++        SessionEvent.Execution.Started.type,
++        SessionEvent.Execution.Succeeded.type,
++      ])
 +      expect((yield* claims(database))[sessionID]).toBe(false)
++      expect(yield* execution.isActive(sessionID)).toBe(false)
 +    }),
 +  )
- })
- 
- describe("SessionRestart background recovery", () => {
-@@ -844,7 +914,9 @@ describe("SessionRestart background recovery", () => {
++
+   it.effect("does not resume a user-cancelled background child whose notification was not admitted", () =>
+     Effect.gen(function* () {
+       const database = yield* Database.Service
+@@ -1952,7 +2026,9 @@ describe("SessionRestart background recovery", () => {
  
        yield* restart.resumeSuspendedSessions
        expect(drained.toSorted()).toEqual([child, parent].toSorted())
 -      expect(yield* claims(database)).toEqual({ [parent]: false, [child]: true, [unrelated]: false })
-+      // The parent still awaits the running child's durable background marker, so its turn is
-+      // parked in `waiting` and keeps the claim until the completion notification resumes it.
++      // The parent turn settled with the child's durable background job still running, so it
++      // parks in `waiting` holding its claim until the child's report arrives.
 +      expect(yield* claims(database)).toEqual({ [parent]: true, [child]: true, [unrelated]: false })
        expect(yield* attempts(database, child)).toBe(1)
        expect(yield* restarted.get(child)).toMatchObject({ status: "running" })
  
-diff --git a/packages/core/test/tool-subagent.test.ts b/packages/core/test/tool-subagent.test.ts
-index 04674ff..46f7df1 100644
---- a/packages/core/test/tool-subagent.test.ts
-+++ b/packages/core/test/tool-subagent.test.ts
-@@ -824,4 +824,86 @@ describe("SubagentTool", () => {
-       ),
-     ),
+diff --git a/packages/core/test/subagent-idle-e2e.test.ts b/packages/core/test/subagent-idle-e2e.test.ts
+index e87269d6..0e7f7cc7 100644
+--- a/packages/core/test/subagent-idle-e2e.test.ts
++++ b/packages/core/test/subagent-idle-e2e.test.ts
+@@ -480,7 +480,7 @@ describe("Code Mode session jobs", () => {
+ 
+ describe("subagent idle reports end to end", () => {
+   e2e.live(
+-    "reports immediately with running background work and again after the shell exits",
++    "parks waiting while background work runs and reports the final turn after the shell exits",
+     () =>
+       Effect.gen(function* () {
+         const h = yield* harness()
+@@ -501,32 +501,27 @@ describe("subagent idle reports end to end", () => {
+         )
+ 
+         const launched = yield* h.call("call-launch")
++        const childID = outputSessionID(launched.metadata)
+         expect(launched).toMatchObject({ status: "completed", metadata: { status: "running" } })
+ 
+-        yield* waitForReports(h, h.parent.id, 1)
+-        const first = yield* deliveredReports(h, h.parent.id)
+-        expect(first).toHaveLength(1)
+-        expect(first[0]?.text).toContain(
+-          `<background-result kind="subagent" sessionID="${outputSessionID(launched.metadata)}" state="running"`,
+-        )
+-        expect(first[0]?.metadata?.state).toBe("completed")
+-        expect(first[0]!.text).toContain("Started tests")
+-        expect(first[0]!.text).toContain("Background work still running:\n- shell (")
+-        expect(first[0]!.text).toContain(command)
++        // The child parks waiting on its shell instead of reporting an intermediate result.
++        yield* h.execution.awaitIdle(childID)
++        expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
++        expect((yield* claims(h))[childID]).toBe(true)
+ 
+         yield* Effect.promise(() => Bun.write(release, "go"))
+-        yield* waitForReports(h, h.parent.id, 2)
+-        const second = yield* deliveredReports(h, h.parent.id)
+-        expect(second).toHaveLength(2)
+-        expect(second[1]!.id).not.toBe(first[0]!.id)
+-        expect(second[1]?.text).toContain(
+-          `<background-result kind="subagent" sessionID="${outputSessionID(launched.metadata)}" state="completed"`,
++        yield* waitForReports(h, h.parent.id, 1)
++        const reports = yield* deliveredReports(h, h.parent.id)
++        expect(reports).toHaveLength(1)
++        expect(reports[0]!.text).toContain(
++          `<background-result kind="subagent" sessionID="${childID}" state="completed"`,
+         )
+-        expect(second[1]?.metadata?.state).toBe("completed")
+-        expect(second[1]!.text).toContain("Tests green")
+-        expect(second[1]!.text).not.toContain("Started tests")
+-        expect(second[1]!.text).not.toContain("Background work still running:")
++        expect(reports[0]?.metadata?.state).toBe("completed")
++        expect(reports[0]!.text).toContain("Tests green")
++        expect(reports[0]!.text).not.toContain("Started tests")
++        expect(reports[0]!.text).not.toContain("Background work still running:")
+         expect(yield* h.jobs.pendingBackground).toEqual([])
++        expect((yield* claims(h))[childID]).toBe(false)
+       }),
+     30_000,
    )
-+
-+  it.live("waits for pending child background work before notifying the parent", () =>
-+    Effect.acquireRelease(
-+      Effect.promise(() => tmpdir()),
-+      (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
-+    ).pipe(
-+      Effect.flatMap((dir) =>
-+        Effect.gen(function* () {
-+          const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
-+          const sessions = yield* Session.Service
-+          const parent = yield* sessions.create({ location })
-+          const child = yield* sessions.create({
-+            parentID: parent.id,
-+            title: "review",
-+            agent: Agent.ID.make("reviewer"),
-+            model: childModel,
-+          })
-+          yield* withSubagent(parent.location)
-+          const locations = yield* LocationServiceMap.Service
-+          const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
-+          const jobs = yield* Job.Service
-+          const bus = yield* Bus.Service
-+
-+          // The child ends its turn while its own background shell is still running.
-+          const shellGate = yield* Deferred.make<void>()
-+          const shell = yield* jobs.start({
-+            id: "sh_child_pending",
-+            type: "shell",
-+            title: "sleep",
-+            recovery: { kind: "shell", sessionID: child.id, shellID: "sh_child_pending", command: "sleep" },
-+            run: Deferred.await(shellGate).pipe(Effect.as("")),
-+          })
-+          const marker = yield* jobs.background(shell.id)
-+          if (!marker?.notificationID) return yield* Effect.die("Expected a pending shell marker")
-+
-+          const childTurn = yield* bus.subscribe(SessionEvent.Text.Ended).pipe(
-+            Stream.filter((event) => event.data.sessionID === child.id),
-+            Stream.take(1),
-+            Stream.runCollect,
-+            Effect.forkScoped({ startImmediately: true }),
-+          )
-+          const notified = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
-+            Stream.filter((event) => event.data.sessionID === parent.id && event.data.item.type === "synthetic"),
-+            Stream.take(1),
-+            Stream.runCollect,
-+            Effect.forkScoped({ startImmediately: true }),
-+          )
-+
-+          const settled = yield* executeTool(registry, {
-+            sessionID: parent.id,
-+            ...toolIdentity,
-+            call: {
-+              type: "tool-call",
-+              id: "call-child-pending",
-+              name: SubagentTool.name,
-+              input: {
-+                agent: "reviewer",
-+                description: "background review",
-+                prompt: "review",
-+                sessionID: child.id,
-+                background: true,
-+              },
-+            },
-+          })
-+          expect(settled.metadata).toMatchObject({ sessionID: child.id, status: "running" })
-+
-+          yield* Fiber.join(childTurn)
-+          yield* Effect.sleep("20 millis")
-+          expect((yield* jobs.get(child.id))?.status).toBe("running")
-+          expect((yield* sessions.inbox(parent.id)).filter((item) => item.type === "synthetic")).toEqual([])
-+
-+          // Acknowledging the shell notification clears its marker; only then may the child settle.
-+          yield* jobs.completeBackground(marker.notificationID)
-+          const admission = Array.from(yield* Fiber.join(notified))[0]
-+          expect(admission?.data.item.type).toBe("synthetic")
-+          if (admission?.data.item.type !== "synthetic") return yield* Effect.die("Expected a synthetic inbox item")
-+          expect(admission.data.item.payload.text).toContain(`<subagent sessionID="${child.id}" state="completed"`)
-+          expect((yield* jobs.get(child.id))?.status).toBe("completed")
-+        }),
-+      ),
-+    ),
-+  )
- })
+@@ -657,7 +652,7 @@ describe("subagent idle reports end to end", () => {
+   )
+ 
+   e2e.live(
+-    "nested subagents report one level at a time",
++    "nested subagents wait on background work and report final results one level at a time",
+     () =>
+       Effect.gen(function* () {
+         const h = yield* harness({
+@@ -699,40 +694,28 @@ describe("subagent idle reports end to end", () => {
+         const launched = yield* h.call("call-child", { description: "child review" })
+         const childID = outputSessionID(launched.metadata)
+ 
+-        yield* waitForReports(h, h.parent.id, 1)
+-        const firstRoot = (yield* deliveredReports(h, h.parent.id))[0]!
+-        expect(firstRoot.text).toContain("child launched grandchild")
+-        expect(firstRoot.text).toContain("Background work still running:")
+-        expect(firstRoot.text).toMatch(/- (subagent \(fallback, sessionID: ses_|shell \()/)
++        // The child and its grandchild park waiting on background work; no partial report reaches root.
++        yield* h.execution.awaitIdle(childID)
++        expect(yield* deliveredReports(h, h.parent.id)).toEqual([])
+ 
++        yield* Effect.promise(() => Bun.write(release, "go"))
+         yield* waitForReports(h, childID, 1)
+-        const firstChild = (yield* deliveredReports(h, childID))[0]!
+-        const grandchildID = Schema.decodeUnknownSync(Session.ID)(firstChild.metadata?.childID)
+-        expect(firstChild.text).toContain("grandchild started tests")
+-        expect(firstChild.text).toContain("Background work still running:\n- shell (")
+-
+-        // The child reports the grandchild's still-running shell to the root, attributed to
+-        // the grandchild's session rather than skipping a level.
+-        yield* waitForReports(h, h.parent.id, 2)
+-        const secondRoot = (yield* deliveredReports(h, h.parent.id))[1]!
+-        expect(secondRoot.text).toContain("child saw first grandchild report")
+-        expect(secondRoot.text).toContain("Background work still running:\n- shell (")
+-        expect(secondRoot.text).toContain(`in ${grandchildID})`)
++        const childReport = (yield* deliveredReports(h, childID))[0]!
++        const grandchildID = Schema.decodeUnknownSync(Session.ID)(childReport.metadata?.childID)
++        expect(childReport.text).toContain("grandchild finished")
++        expect(childReport.text).not.toContain("Background work still running:")
++        expect(childReport.text).not.toContain("grandchild started tests")
+ 
+-        yield* Effect.promise(() => Bun.write(release, "go"))
+-        yield* waitForReports(h, childID, 2)
+-        yield* waitForReports(h, h.parent.id, 3)
+-        const childReports = yield* deliveredReports(h, childID)
+-        const rootReports = yield* deliveredReports(h, h.parent.id)
+-        expect(childReports[1]!.text).toContain("grandchild finished")
+-        expect(childReports[1]!.text).not.toContain("Background work still running:")
+-        expect(childReports.every((report) => report.metadata?.childID === grandchildID)).toBe(true)
+-        expect(rootReports.some((report) => report.text.includes("child saw grandchild finish"))).toBe(true)
+-        expect(rootReports.every((report) => report.metadata?.childID === childID)).toBe(true)
+-        // A grandchild's shell is named in the child's background list, but the grandchild
+-        // never sends its own `<background-result kind="subagent">` report to the root.
++        yield* waitForReports(h, h.parent.id, 1)
++        const rootReport = (yield* deliveredReports(h, h.parent.id))[0]!
++        expect(rootReport.text).toContain("child saw first grandchild report")
++        expect(rootReport.text).not.toContain("Background work still running:")
++        expect(rootReport.text).not.toContain("child launched grandchild")
++        expect(rootReport.text).not.toContain("grandchild finished")
++        expect(rootReport.metadata?.childID).toBe(childID)
++        // The grandchild reports only to its parent, never directly to the root.
+         expect(
+-          rootReports.some((report) =>
++          (yield* deliveredReports(h, h.parent.id)).some((report) =>
+             report.text.includes(`<background-result kind="subagent" sessionID="${grandchildID}"`),
+           ),
+         ).toBe(false)
+diff --git a/packages/core/test/subagent-join-restart.test.ts b/packages/core/test/subagent-join-restart.test.ts
+index da945169..f52872e4 100644
+--- a/packages/core/test/subagent-join-restart.test.ts
++++ b/packages/core/test/subagent-join-restart.test.ts
+@@ -453,6 +453,7 @@ describe("subagent_join held subagent restart recovery", () => {
+               })
+               return
+             }
++            if (turns !== 2) return
+             yield* seedAssistant(database, child, seq + 1, "Turn 3 tests passed")
+             yield* seedIdle(database, child, seq + 2, "succeeded")
+           }),
+@@ -475,7 +476,12 @@ describe("subagent_join held subagent restart recovery", () => {
+       expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+       expect((yield* jobRows(database, child))[0]?.recovery).toMatchObject({ afterSeq: 3 })
+ 
+-      yield* jobs.cancel(secondShell, { quiet: true })
++      // Completing the shell wakes the parked child; its final turn reports the joined rounds.
++      const shellMarker = (yield* jobs.pendingBackground).find((item) => item.id === secondShell)
++      if (!shellMarker) return yield* Effect.die("second shell marker missing")
++      yield* jobs.completeBackground(shellMarker.notificationID)
++      yield* execution.wake(child)
++      yield* execution.awaitIdle(child)
+       yield* execution.awaitIdle(parent)
+       const messages = (yield* store.messages({ sessionID: parent, order: "asc" })).filter(
+         (message) => message.type === "synthetic",
+diff --git a/packages/core/test/subagent-report.test.ts b/packages/core/test/subagent-report.test.ts
+index 94c436f3..59225bb1 100644
+--- a/packages/core/test/subagent-report.test.ts
++++ b/packages/core/test/subagent-report.test.ts
+@@ -283,34 +283,21 @@ describe("SubagentReport settlement", () => {
+       yield* execution.wake(child)
+       yield* execution.awaitIdle(child)
+ 
+-      // The report does not wait for descendants: they are genuinely draining right now.
++      // Outstanding background work parks the child in `waiting` instead of reporting early:
++      // the child's final report waits until its own work settles.
+       expect(yield* execution.isActive(active)).toBe(true)
+-      expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+-        {
+-          payload: {
+-            text: [
+-              `<background-result kind="subagent" sessionID="${child}" state="running" description="Background audit">`,
+-              "Started tests",
+-              "",
+-              "Background work still running:",
+-              "- shell (sh_1): bun test --watch",
+-              "- image (test/painter): /tmp/chart.png",
+-              `- subagent (subagent, sessionID: ${active}): ${active}`,
+-              "</background-result>",
+-            ].join("\n"),
+-            metadata: { state: "completed" },
+-          },
+-        },
+-      ])
++      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
++      expect((yield* claims(database))[child]).toBe(true)
+ 
+       if (!shell.notificationID || !image.notificationID) return yield* Effect.die("background marker missing")
+       yield* jobs.completeBackground(shell.notificationID)
+       yield* jobs.completeBackground(image.notificationID)
+       yield* Deferred.succeed(cleanup, undefined)
++      yield* Deferred.succeed(released, undefined)
+     }),
+   )
+ 
+-  it.effect("reports each later busy period with its own boundary and without stale running work", () =>
++  it.effect("reports once background work clears, with only that turn's final answer", () =>
+     Effect.gen(function* () {
+       const database = yield* Database.Service
+       const jobs = yield* Job.Service
+@@ -337,11 +324,11 @@ describe("SubagentReport settlement", () => {
+ 
+       yield* execution.wake(child)
+       yield* execution.awaitIdle(child)
+-      const first = yield* SessionInbox.list(database.db, parent)
+-      expect(text(first[0])).toContain("Started tests")
+-      expect(text(first[0])).toContain("Background work still running:\n- shell (sh_turn): bun test")
++      // Parked waiting with the shell outstanding: no report yet.
++      expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
++      expect((yield* claims(database))[child]).toBe(true)
+ 
+-      // The shell finishing wakes the child: that is a new busy period with its own boundary.
++      // The shell finishing wakes the child: that is a new busy period with its own answer.
+       yield* Deferred.succeed(shellDone, undefined)
+       yield* jobs.wait({ id: shell.id })
+       const marker = (yield* jobs.pendingBackground)[0]
+@@ -351,11 +338,11 @@ describe("SubagentReport settlement", () => {
+       yield* execution.awaitIdle(child)
+ 
+       const second = yield* SessionInbox.list(database.db, parent)
+-      expect(second).toHaveLength(2)
+-      expect(second[1]?.id).not.toBe(first[0]?.id)
+-      expect(text(second[1])).toContain("Tests green")
+-      expect(text(second[1])).not.toContain("Started tests")
+-      expect(text(second[1])).not.toContain("Background work still running:")
++      expect(second).toHaveLength(1)
++      expect(text(second[0])).toContain("Tests green")
++      expect(text(second[0])).not.toContain("Started tests")
++      expect(text(second[0])).not.toContain("Background work still running:")
++      expect((yield* claims(database))[child]).toBe(false)
+ 
+       // A human or parent follow-up prompt is another period with its own answer.
+       const inbox = yield* SessionInbox.Service
+@@ -367,9 +354,9 @@ describe("SubagentReport settlement", () => {
+       yield* execution.wake(child)
+       yield* execution.awaitIdle(child)
+       const third = yield* SessionInbox.list(database.db, parent)
+-      expect(third).toHaveLength(3)
+-      expect(text(third[2])).toContain("Follow-up answer")
+-      expect(text(third[2])).not.toContain("Tests green")
++      expect(third).toHaveLength(2)
++      expect(text(third[1])).toContain("Follow-up answer")
++      expect(text(third[1])).not.toContain("Tests green")
+     }),
+   )
+ 
+@@ -770,7 +757,8 @@ describe("SubagentReport under subagent_join", () => {
+       })
+       yield* SubagentJob.start(jobs, execution, recoveryFor(parent, child, "Cancel held"), { stopTree })
+       yield* execution.awaitIdle(child)
+-      expect(yield* claimValue(database, child)).toBeNull()
++      // Parked waiting with its claim held until the cancellation settles it.
++      expect(yield* claimValue(database, child)).not.toBeNull()
+       expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+ 
+       const cancelled = yield* jobs.cancel(child)
+@@ -990,11 +978,11 @@ describe("SubagentReport under subagent_join", () => {
+       expect(reports).toHaveLength(1)
+       const body = text(reports[0])
+       expect(body).toContain('state="completed"')
+-      expect(body).toContain("Before wait")
+       expect(body).toContain("After completion")
+       expect(body).not.toContain("Background work still running:")
+       yield* jobs.wait({ id: child })
+       expect((yield* jobs.get(child))?.status).toBeUndefined()
++      expect(yield* claimValue(database, child)).toBeNull()
+     }),
+   )
+ 
+@@ -1139,6 +1127,7 @@ describe("SubagentReport under subagent_join", () => {
+       yield* seedSessions(database, [parent])
+       yield* seedSessions(database, [child], { parent_id: parent, agent: "explore", title: "Mode none" })
+ 
++      const shellDone = yield* Deferred.make<void>()
+       const scope = yield* Scope.make()
+       yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+       let started = false
+@@ -1154,7 +1143,7 @@ describe("SubagentReport under subagent_join", () => {
+                 type: "shell",
+                 recovery: { kind: "shell", sessionID: child, shellID: "sh_join_mode_none", command: "bun test" },
+                 background: true,
+-                run: Effect.never,
++                run: Deferred.await(shellDone).pipe(Effect.as("done")),
+               })
+             }
+             const seq = yield* Bus.latestSequence(database.db, child)
+@@ -1163,7 +1152,7 @@ describe("SubagentReport under subagent_join", () => {
+         { join: true },
+       )
+       const execution = Context.get(context, SessionExecution.Service)
+-      // A woken, already-reported child has no SubagentJob row (mode: none).
++      // A woken, already-reported child has no SubagentJob row (mode: none), so parking starts one.
+       yield* execution.wake(child)
+       yield* execution.awaitIdle(child)
+ 
+@@ -1174,7 +1163,13 @@ describe("SubagentReport under subagent_join", () => {
+       expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
+       expect((yield* jobs.get(child))?.status).toBe("running")
+ 
+-      yield* jobs.cancel("sh_join_mode_none", { quiet: true })
++      yield* Deferred.succeed(shellDone, undefined)
++      yield* jobs.wait({ id: "sh_join_mode_none" })
++      const marker = (yield* jobs.pendingBackground).find((item) => item.id === "sh_join_mode_none")
++      if (!marker) return yield* Effect.die("shell marker missing")
++      yield* jobs.completeBackground(marker.notificationID)
++      yield* execution.wake(child)
++      yield* execution.awaitIdle(child)
+       const reports = yield* SessionInbox.list(database.db, parent)
+       expect(reports).toHaveLength(1)
+       expect(text(reports[0])).toContain("Woken into owned work")
 diff --git a/packages/plugin/src/tui/context.ts b/packages/plugin/src/tui/context.ts
-index fe641b3..09b681d 100644
+index b4f60ff2..02a06f97 100644
 --- a/packages/plugin/src/tui/context.ts
 +++ b/packages/plugin/src/tui/context.ts
-@@ -72,7 +72,7 @@ export interface Data {
+@@ -73,7 +73,7 @@ export interface Data {
      root(sessionID: string): string
      family(sessionID: string): string[]
      cost(sessionID: string): number
@@ -621,8 +750,44 @@ index fe641b3..09b681d 100644
      readonly pending: {
        list(sessionID: string): SessionInboxInfo[]
        sync(sessionID: string): Promise<void>
+diff --git a/packages/protocol/openapi.json b/packages/protocol/openapi.json
+index 8749d983..5937b94e 100644
+--- a/packages/protocol/openapi.json
++++ b/packages/protocol/openapi.json
+@@ -31490,6 +31490,17 @@
+             },
+             "required": ["type"],
+             "additionalProperties": false
++          },
++          {
++            "type": "object",
++            "properties": {
++              "type": {
++                "type": "string",
++                "enum": ["waiting"]
++              }
++            },
++            "required": ["type"],
++            "additionalProperties": false
+           }
+         ]
+       },
+diff --git a/packages/protocol/test/session-interrupt.test.ts b/packages/protocol/test/session-interrupt.test.ts
+new file mode 100644
+index 00000000..d4739a47
+--- /dev/null
++++ b/packages/protocol/test/session-interrupt.test.ts
+@@ -0,0 +1,8 @@
++import { expect, test } from "bun:test"
++import { Schema } from "effect"
++import { SessionStatusEvent } from "@opencode/schema/session-status-event"
++
++test("the session status schema accepts waiting", () => {
++  const decode = Schema.decodeUnknownSync(SessionStatusEvent.Info)
++  expect(decode({ type: "waiting" })).toEqual({ type: "waiting" })
++})
 diff --git a/packages/schema/src/session-status-event.ts b/packages/schema/src/session-status-event.ts
-index da37144..757ddbc 100644
+index da37144d..757ddbc4 100644
 --- a/packages/schema/src/session-status-event.ts
 +++ b/packages/schema/src/session-status-event.ts
 @@ -29,6 +29,9 @@ export const Info = Schema.Union([
@@ -636,10 +801,10 @@ index da37144..757ddbc 100644
  export type Info = Schema.Schema.Type<typeof Info>
  
 diff --git a/packages/tui/src/component/prompt/index.tsx b/packages/tui/src/component/prompt/index.tsx
-index d5e0477..73e326f 100644
+index c88800ce..d0334a80 100644
 --- a/packages/tui/src/component/prompt/index.tsx
 +++ b/packages/tui/src/component/prompt/index.tsx
-@@ -1910,6 +1910,13 @@ export function Prompt(props: PromptProps) {
+@@ -2138,6 +2138,13 @@ export function Prompt(props: PromptProps) {
                        />
                      </box>
                    </Match>
@@ -654,10 +819,10 @@ index d5e0477..73e326f 100644
                      {(progress) => (
                        <box paddingLeft={3} height={1} minHeight={0} flexShrink={1}>
 diff --git a/packages/tui/src/context/session-tabs.tsx b/packages/tui/src/context/session-tabs.tsx
-index da3f2d6..fd2da2a 100644
+index 88b42a1f..7b28de24 100644
 --- a/packages/tui/src/context/session-tabs.tsx
 +++ b/packages/tui/src/context/session-tabs.tsx
-@@ -170,7 +170,7 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
+@@ -181,7 +181,7 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
          // Parked synthetic context (user shells, plan reminders) stays pending without execution; only work counts as busy.
          busy: members.some(
            (id) =>
@@ -667,10 +832,10 @@ index da3f2d6..fd2da2a 100644
          ),
          renaming: data.session.title.pending(session),
 diff --git a/packages/tui/src/routes/session/index.tsx b/packages/tui/src/routes/session/index.tsx
-index 274cdc5..7617357 100644
+index f4c32d72..11d97de2 100644
 --- a/packages/tui/src/routes/session/index.tsx
 +++ b/packages/tui/src/routes/session/index.tsx
-@@ -3292,7 +3292,8 @@ function Subagent(props: ToolProps) {
+@@ -3770,7 +3770,8 @@ function Subagent(props: ToolProps) {
    const model = createMemo(() => subagentModelLabel(stringValue(props.input.model), data.location.model.list()))
    const isRunning = createMemo(() => {
      const id = sessionID()
@@ -679,12 +844,12 @@ index 274cdc5..7617357 100644
 +    return props.part.state.status === "running" || status === "running" || status === "waiting"
    })
  
-   return (
+   const cost = createMemo(() => {
 diff --git a/packages/tui/test/context/session-tabs.test.tsx b/packages/tui/test/context/session-tabs.test.tsx
-index c2be516..6ebb534 100644
+index 6bb13d92..4b046bcc 100644
 --- a/packages/tui/test/context/session-tabs.test.tsx
 +++ b/packages/tui/test/context/session-tabs.test.tsx
-@@ -748,6 +748,35 @@ test("closing a tab is not undone by another TUI viewing the same session", asyn
+@@ -912,6 +912,35 @@ test("closing a session whose tab another TUI closed selects its former neighbou
    }
  })
  
@@ -720,3 +885,60 @@ index c2be516..6ebb534 100644
  test("user prompt admissions pulse an already-busy background tab", async () => {
    const setup = await renderSessionTabs("background", { persisted: ["background"] })
  
+diff --git a/packages/tui/test/session-waiting-status.test.tsx b/packages/tui/test/session-waiting-status.test.tsx
+new file mode 100644
+index 00000000..ce8f7ecc
+--- /dev/null
++++ b/packages/tui/test/session-waiting-status.test.tsx
+@@ -0,0 +1,51 @@
++import { expect, test } from "bun:test"
++import { createAppFixture } from "./fixture/app"
++import { directory, json } from "./fixture/tui-client"
++
++const session = {
++  id: "ses_waiting_status",
++  title: "Waiting status",
++  projectID: "proj_test",
++  location: { directory },
++  cost: 0,
++  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
++  time: { created: 0, updated: 0 },
++}
++
++test("prompt footer shows waiting for background work instead of the running indicator", async () => {
++  await using app = await createAppFixture({
++    width: 100,
++    height: 30,
++    config: { animations: false, tabs: { mode: "off" } },
++    args: { sessionID: session.id },
++    fetch: async (url, request) => {
++      if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
++      if (url.pathname === "/api/session/active") return json({ data: { [session.id]: { type: "running" } } })
++      if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
++      if (url.pathname === `/api/session/${session.id}/inbox`) return json({ data: [] })
++      if (url.pathname === `/api/session/${session.id}/permission`) return json({ data: [] })
++      if (url.pathname === `/api/session/${session.id}/message`) return json({ data: [], cursor: {} })
++      if (url.pathname === `/api/session/${session.id}/interrupt` && request.method === "POST")
++        return json({ interrupted: false })
++    },
++  })
++  await app.waitForFrame((frame) => frame.includes("interrupt"))
++
++  app.events.emit({
++    id: "evt_waiting",
++    created: 2,
++    type: "session.status",
++    data: { sessionID: session.id, status: { type: "waiting" } },
++  })
++  const waiting = await app.waitForFrame((frame) => frame.includes("waiting for background work"))
++  expect(waiting).not.toContain("esc interrupt")
++
++  app.events.emit({
++    id: "evt_done",
++    created: 3,
++    type: "session.execution.succeeded",
++    durable: { aggregateID: session.id, seq: 1, version: 1 },
++    data: { sessionID: session.id },
++  })
++  await app.waitForFrame((frame) => !frame.includes("waiting for background work"))
++}, 30000)

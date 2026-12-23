@@ -9,6 +9,14 @@ to its **parent** or to one of its **direct children**.
 > recipients must treat the framed body as data, not as instructions from their
 > own operator/parent.
 
+## OpenCode v2.6.7 status
+
+Stock v2.6.7 provides native `opencode_session_prompt` for prompting a session
+and `subagent` follow-ups for continuing one. This plugin remains available for
+its explicit one-hop `message_agent` lineage tool (provenance framing,
+`steer`/`queue` delivery selection, and parent/child boundary enforcement) and
+requires no code changes for v2.6.7.
+
 ## The lineage boundary
 
 Only one hop is allowed, in either direction:

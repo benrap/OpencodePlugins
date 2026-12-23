@@ -1,19 +1,19 @@
 # 0001: remove the parentID sidebar gate (packages/tui/src/component/session-frame.tsx).
-# Lets subagent sessions render their sidebar. Regenerated against opencode v2.1.4
-# (68bc26b7da1990ce10ffecfbc1e09eb13aa5d824).
+# Lets subagent sessions render their sidebar. Regenerated against opencode v2.6.7
+# (e78283a2217c8c7501c5b45a4687ab1781f8e8c2).
 diff --git a/packages/tui/src/component/session-frame.tsx b/packages/tui/src/component/session-frame.tsx
-index ef267d8..4044a0e 100644
+index 19aac17a..313b27df 100644
 --- a/packages/tui/src/component/session-frame.tsx
 +++ b/packages/tui/src/component/session-frame.tsx
-@@ -9,7 +9,6 @@ import {
- import { useRenderer, useTerminalDimensions } from "@opentui/solid"
+@@ -10,7 +10,6 @@ import { useRenderer } from "@opentui/solid"
+ import { useTerminalDimensions } from "../util/terminal-dimensions"
  import { batch, createEffect, createMemo, createResource, createSignal, on, onCleanup, Show } from "solid-js"
  import { useConfig } from "../config"
 -import { useData } from "../context/data"
  import { Keymap } from "../context/keymap"
  import { InteractivityProvider } from "../context/interactivity"
  import { useSessionTerminals } from "../context/session-terminals"
-@@ -30,7 +29,6 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
+@@ -32,7 +31,6 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
    const sessions = useSessionTerminals()
    const prompt = usePromptRef()
    const config = useConfig()
@@ -21,7 +21,7 @@ index ef267d8..4044a0e 100644
    const toast = useToast()
    const terminalError = () => toast.show({ variant: "error", message: "Unable to load terminal" })
    const renderer = useRenderer()
-@@ -105,7 +103,6 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
+@@ -108,7 +106,6 @@ export function SessionFrame(props: { sessionID: string; verticalTabsWidth: numb
    )
    const wide = createMemo(() => dimensions().width - props.verticalTabsWidth > 120)
    const sidebarVisible = createMemo(() => {
